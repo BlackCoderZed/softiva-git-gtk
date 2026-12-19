@@ -34,6 +34,9 @@ class CommitView(Gtk.Box):
         self._on_repo_changed = on_repo_changed
         self._statuses: list[git_backend.FileStatus] = []
         self._last_diff_target: tuple[git_backend.FileStatus, bool] | None = None
+        self._manually_unstaged: set[str] = set()
+        self._last_repo: str | None = None
+        self._unstaged_checks: dict[str, Gtk.CheckButton] = {}
 
         # Action toolbar
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -114,10 +117,28 @@ class CommitView(Gtk.Box):
 
         # Unstaged / Untracked / Conflicted section
         unstaged_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        unstaged_hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         unstaged_hdr = Gtk.Label(label="Unstaged & Untracked Changes")
         unstaged_hdr.set_xalign(0)
+        unstaged_hdr.set_hexpand(True)
         unstaged_hdr.add_css_class("heading")
-        unstaged_box.append(unstaged_hdr)
+        unstaged_hdr_box.append(unstaged_hdr)
+
+        sel_all_btn = Gtk.Button(label="Select All")
+        sel_all_btn.add_css_class("flat")
+        sel_all_btn.connect("clicked", lambda *_: self._set_all_unstaged_checked(True))
+        unstaged_hdr_box.append(sel_all_btn)
+
+        unsel_all_btn = Gtk.Button(label="Unselect All")
+        unsel_all_btn.add_css_class("flat")
+        unsel_all_btn.connect("clicked", lambda *_: self._set_all_unstaged_checked(False))
+        unstaged_hdr_box.append(unsel_all_btn)
+
+        stage_sel_btn = Gtk.Button(label="Stage Selected")
+        stage_sel_btn.connect("clicked", self._on_stage_selected)
+        unstaged_hdr_box.append(stage_sel_btn)
+
+        unstaged_box.append(unstaged_hdr_box)
 
         self._unstaged_list = Gtk.ListBox()
         self._unstaged_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
@@ -204,19 +225,34 @@ class CommitView(Gtk.Box):
 
     def refresh(self) -> None:
         repo = self._get_repo()
+        if repo != self._last_repo:
+            self._last_repo = repo
+            self._manually_unstaged.clear()
         if not repo:
             self._clear_lists()
             self._diff_viewer.clear("Open or clone a repository to begin.")
             return
 
+        manually_excluded = set(self._manually_unstaged)
+
         def worker():
             summary = git_backend.get_repo_summary(repo)
             statuses = git_backend.get_status(repo)
+            if summary.state == "clean":
+                to_auto_stage = [
+                    fs.path
+                    for fs in statuses
+                    if fs.unstaged and not fs.untracked and not fs.conflicted and fs.path not in manually_excluded
+                ]
+                if to_auto_stage:
+                    git_backend.stage_files(repo, to_auto_stage)
+                    statuses = git_backend.get_status(repo)
             GLib.idle_add(self._apply_status, summary, statuses)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _clear_lists(self) -> None:
+        self._unstaged_checks.clear()
         for lb in (self._staged_list, self._unstaged_list):
             while child := lb.get_first_child():
                 lb.remove(child)
@@ -258,6 +294,11 @@ class CommitView(Gtk.Box):
         box.set_margin_end(6)
         box.set_margin_top(4)
         box.set_margin_bottom(4)
+
+        if not is_staged:
+            chk = Gtk.CheckButton()
+            self._unstaged_checks[fs.path] = chk
+            box.append(chk)
 
         badge = Gtk.Label(label=fs.status_label[:3].upper())
         badge.set_width_chars(4)
@@ -334,10 +375,20 @@ class CommitView(Gtk.Box):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _set_all_unstaged_checked(self, checked: bool) -> None:
+        for chk in self._unstaged_checks.values():
+            chk.set_active(checked)
+
+    def _on_stage_selected(self, _btn: Gtk.Button) -> None:
+        selected = [p for p, chk in self._unstaged_checks.items() if chk.get_active()]
+        if selected:
+            self._stage(selected)
+
     def _stage(self, paths: list[str]) -> None:
         repo = self._get_repo()
         if not repo:
             return
+        self._manually_unstaged.difference_update(paths)
         res = git_backend.stage_files(repo, paths)
         if not res.ok:
             show_message(self._get_window(), "Stage Failed", res.output)
@@ -347,6 +398,7 @@ class CommitView(Gtk.Box):
         repo = self._get_repo()
         if not repo:
             return
+        self._manually_unstaged.update(paths)
         res = git_backend.unstage_files(repo, paths)
         if not res.ok:
             show_message(self._get_window(), "Unstage Failed", res.output)
@@ -356,6 +408,7 @@ class CommitView(Gtk.Box):
         repo = self._get_repo()
         if not repo:
             return
+        self._manually_unstaged.clear()
         res = git_backend.stage_all(repo)
         if not res.ok:
             show_message(self._get_window(), "Stage All Failed", res.output)
@@ -365,6 +418,7 @@ class CommitView(Gtk.Box):
         repo = self._get_repo()
         if not repo:
             return
+        self._manually_unstaged.update(fs.path for fs in self._statuses if fs.staged)
         res = git_backend.unstage_all(repo)
         if not res.ok:
             show_message(self._get_window(), "Unstage All Failed", res.output)
@@ -465,6 +519,7 @@ class CommitView(Gtk.Box):
 
         self._msg_view.get_buffer().set_text("")
         self._amend_chk.set_active(False)
+        self._manually_unstaged.clear()
 
         if push_res is not None and not push_res.ok:
             show_message(self._get_window(), "Committed, but Push Failed", push_res.output)

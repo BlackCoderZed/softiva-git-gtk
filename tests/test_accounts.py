@@ -85,6 +85,37 @@ class TestAccounts(unittest.TestCase):
         self.assertIn("credential.helper=", joined)
         self.assertIn("http.https://gitlab.corp.local.sslVerify=false", joined)
 
+    def test_github_device_flow_start_and_poll(self) -> None:
+        with patch.object(
+            accounts,
+            "_http_post_form_json",
+            return_value=(
+                200,
+                {
+                    "device_code": "dev123",
+                    "user_code": "ABCD-1234",
+                    "verification_uri": "https://github.com/login/device",
+                    "expires_in": 600,
+                    "interval": 1,
+                },
+                "",
+            ),
+        ):
+            ok, info, err = accounts.start_github_device_flow()
+        self.assertTrue(ok, err)
+        assert info is not None
+        self.assertEqual(info.user_code, "ABCD-1234")
+
+        responses = [
+            (200, {"error": "authorization_pending"}, ""),
+            (200, {"access_token": "gho_browser_token"}, ""),
+        ]
+        with patch.object(accounts, "_http_post_form_json", side_effect=responses):
+            with patch("softiva_git.accounts.time.sleep", return_value=None):
+                ok_tok, tok, tok_err = accounts.poll_github_device_token("dev123", interval=1, expires_in=60)
+        self.assertTrue(ok_tok, tok_err)
+        self.assertEqual(tok, "gho_browser_token")
+
 
 if __name__ == "__main__":
     unittest.main()

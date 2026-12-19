@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import ssl
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,6 +19,16 @@ from .config_store import DEFAULT_CONFIG_DIR
 
 
 PROVIDERS = ("git", "github", "gitlab", "gitlab_private")
+GITHUB_OAUTH_CLIENT_ID = os.environ.get("SOFTIVA_GITHUB_CLIENT_ID", "178c6fc778ccc68e1d6a")
+
+
+@dataclass
+class DeviceCodeInfo:
+    device_code: str
+    user_code: str
+    verification_uri: str
+    expires_in: int = 900
+    interval: int = 5
 
 
 @dataclass
@@ -193,6 +205,106 @@ def _http_get_json(
         return exc.code, None, body
     except Exception as exc:
         return 0, None, str(exc)
+
+
+def _http_post_form_json(
+    url: str,
+    form: dict[str, str],
+    timeout: int = 12,
+) -> tuple[int, Any, str]:
+    encoded = urllib.parse.urlencode(form).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=encoded,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "Softiva-Git-GTK/0.1",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(body), ""
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        return exc.code, None, body
+    except Exception as exc:
+        return 0, None, str(exc)
+
+
+def start_github_device_flow(
+    client_id: str | None = None,
+    scope: str = "repo read:user user:email",
+) -> tuple[bool, DeviceCodeInfo | None, str]:
+    cid = (client_id or GITHUB_OAUTH_CLIENT_ID).strip()
+    status, data, err = _http_post_form_json(
+        "https://github.com/login/device/code",
+        {"client_id": cid, "scope": scope},
+    )
+    if status == 200 and isinstance(data, dict) and data.get("device_code") and data.get("user_code"):
+        return (
+            True,
+            DeviceCodeInfo(
+                device_code=str(data["device_code"]),
+                user_code=str(data["user_code"]),
+                verification_uri=str(data.get("verification_uri") or "https://github.com/login/device"),
+                expires_in=int(data.get("expires_in") or 900),
+                interval=int(data.get("interval") or 5),
+            ),
+            "",
+        )
+    return False, None, f"Failed to start GitHub browser login (HTTP {status}): {err}"
+
+
+def poll_github_device_token(
+    device_code: str,
+    interval: int = 5,
+    expires_in: int = 900,
+    client_id: str | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str, str]:
+    cid = (client_id or GITHUB_OAUTH_CLIENT_ID).strip()
+    deadline = time.monotonic() + max(30, expires_in)
+    wait_s = max(1, interval)
+
+    while time.monotonic() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "", "Browser login cancelled."
+
+        if cancel_event is not None:
+            if cancel_event.wait(wait_s):
+                return False, "", "Browser login cancelled."
+        else:
+            time.sleep(wait_s)
+
+        status, data, err = _http_post_form_json(
+            "https://github.com/login/oauth/access_token",
+            {
+                "client_id": cid,
+                "device_code": device_code,
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            },
+        )
+        if status != 200 or not isinstance(data, dict):
+            return False, "", f"GitHub OAuth polling failed (HTTP {status}): {err}"
+
+        tok = data.get("access_token")
+        if tok:
+            return True, str(tok), ""
+
+        err_code = str(data.get("error") or "")
+        if err_code == "authorization_pending":
+            continue
+        if err_code == "slow_down":
+            wait_s += 5
+            continue
+        if err_code in ("expired_token", "access_denied"):
+            return False, "", str(data.get("error_description") or err_code)
+        return False, "", str(data.get("error_description") or err_code or "Unknown OAuth error")
+
+    return False, "", "GitHub browser login timed out."
 
 
 def verify_github_token(token: str) -> VerifyResult:

@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import threading
 import uuid
+import webbrowser
 from typing import Callable
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from .. import git_backend
 from ..accounts import (
     Account,
     AccountStore,
+    DeviceCodeInfo,
     VerifyResult,
     normalize_host_and_base_url,
+    poll_github_device_token,
+    start_github_device_flow,
     verify_github_token,
     verify_gitlab_token,
 )
@@ -36,6 +40,8 @@ class AccountsDialog(Adw.Window):
         self.set_default_size(620, 660)
         self._store = AccountStore()
         self._on_changed = on_changed
+        self._oauth_cancel: threading.Event | None = None
+        self.connect("close-request", self._on_close_request)
 
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(Adw.HeaderBar())
@@ -148,7 +154,17 @@ class AccountsDialog(Adw.Window):
         self._signin_btn.connect("clicked", self._on_signin_clicked)
         action_box.append(self._signin_btn)
 
-        self._gh_cli_btn = Gtk.Button(label="Import from GitHub CLI (gh)")
+        self._browser_btn = Gtk.Button(label="Sign in with Browser")
+        self._browser_btn.add_css_class("suggested-action")
+        self._browser_btn.connect("clicked", self._on_browser_login)
+        action_box.append(self._browser_btn)
+
+        self._cancel_browser_btn = Gtk.Button(label="Cancel Login")
+        self._cancel_browser_btn.set_visible(False)
+        self._cancel_browser_btn.connect("clicked", self._on_cancel_browser_login)
+        action_box.append(self._cancel_browser_btn)
+
+        self._gh_cli_btn = Gtk.Button(label="Import from gh CLI")
         self._gh_cli_btn.connect("clicked", self._on_import_gh_cli)
         action_box.append(self._gh_cli_btn)
 
@@ -157,6 +173,7 @@ class AccountsDialog(Adw.Window):
         self._status_label = Gtk.Label(label="")
         self._status_label.set_xalign(0)
         self._status_label.set_wrap(True)
+        self._status_label.set_selectable(True)
         self._status_label.set_margin_top(4)
         add_group.add(self._status_label)
 
@@ -180,17 +197,21 @@ class AccountsDialog(Adw.Window):
             self._host_row.set_visible(False)
             self._user_row.set_visible(False)
             self._ssl_row.set_visible(False)
+            self._browser_btn.set_visible(True)
             self._gh_cli_btn.set_visible(True)
-            self._signin_btn.set_label("Verify & Sign In to GitHub")
+            self._signin_btn.set_label("Verify PAT")
+            self._signin_btn.remove_css_class("suggested-action")
             self._hint_label.set_text(
-                "Create a GitHub Personal Access Token (classic: 'repo' scope, or fine-grained with Repository Contents read/write), or import from 'gh' CLI."
+                "Click 'Sign in with Browser' to authorize GitHub in your browser, import from 'gh' CLI, or paste a Personal Access Token above."
             )
         elif provider == "gitlab":
             self._host_row.set_visible(False)
             self._user_row.set_visible(False)
             self._ssl_row.set_visible(False)
+            self._browser_btn.set_visible(False)
             self._gh_cli_btn.set_visible(False)
             self._signin_btn.set_label("Verify & Sign In to GitLab")
+            self._signin_btn.add_css_class("suggested-action")
             self._hint_label.set_text(
                 "Create a GitLab Personal Access Token on gitlab.com with 'read_repository' / 'write_repository' and 'read_user' scopes."
             )
@@ -199,8 +220,10 @@ class AccountsDialog(Adw.Window):
             self._host_row.set_title("Private GitLab URL (e.g. https://gitlab.company.com)")
             self._user_row.set_visible(False)
             self._ssl_row.set_visible(True)
+            self._browser_btn.set_visible(False)
             self._gh_cli_btn.set_visible(False)
             self._signin_btn.set_label("Verify & Sign In to Private GitLab")
+            self._signin_btn.add_css_class("suggested-action")
             self._hint_label.set_text(
                 "Enter your self-hosted GitLab URL and Personal Access Token. Disable SSL verification only for self-signed internal servers."
             )
@@ -209,8 +232,10 @@ class AccountsDialog(Adw.Window):
             self._host_row.set_title("Git Server Host / URL (e.g. git.company.com)")
             self._user_row.set_visible(True)
             self._ssl_row.set_visible(True)
+            self._browser_btn.set_visible(False)
             self._gh_cli_btn.set_visible(False)
             self._signin_btn.set_label("Save Git Credentials")
+            self._signin_btn.add_css_class("suggested-action")
             self._hint_label.set_text(
                 "Store HTTPS username and password/token for any Git server (Bitbucket, Gitea, Azure DevOps, or custom Git)."
             )
@@ -315,6 +340,87 @@ class AccountsDialog(Adw.Window):
             destructive=True,
             on_confirm=do_remove,
         )
+
+    def _on_close_request(self, _win: Gtk.Window) -> bool:
+        if self._oauth_cancel is not None:
+            self._oauth_cancel.set()
+        return False
+
+    def _on_cancel_browser_login(self, _btn: Gtk.Button) -> None:
+        if self._oauth_cancel is not None:
+            self._oauth_cancel.set()
+        self._cancel_browser_btn.set_visible(False)
+        self._browser_btn.set_sensitive(True)
+        self._spinner.stop()
+        self._status_label.set_text("Browser login cancelled.")
+
+    def _on_browser_login(self, _btn: Gtk.Button) -> None:
+        if self._oauth_cancel is not None:
+            self._oauth_cancel.set()
+        cancel_ev = threading.Event()
+        self._oauth_cancel = cancel_ev
+
+        self._browser_btn.set_sensitive(False)
+        self._cancel_browser_btn.set_visible(True)
+        self._spinner.start()
+        self._status_label.set_text("Requesting GitHub browser login code...")
+
+        def worker():
+            ok, info, err = start_github_device_flow()
+            if not ok or info is None:
+                GLib.idle_add(self._finish_browser_error, err)
+                return
+
+            GLib.idle_add(self._on_device_code_ready, info)
+            tok_ok, token, tok_err = poll_github_device_token(
+                device_code=info.device_code,
+                interval=info.interval,
+                expires_in=info.expires_in,
+                cancel_event=cancel_ev,
+            )
+            if not tok_ok:
+                GLib.idle_add(self._finish_browser_error, tok_err)
+                return
+
+            vr = verify_github_token(token)
+            GLib.idle_add(self._finish_browser_success, token, vr)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_device_code_ready(self, info: DeviceCodeInfo) -> None:
+        # Copy code to clipboard and open browser
+        try:
+            display = Gdk.Display.get_default()
+            if display is not None:
+                display.get_clipboard().set(info.user_code)
+        except Exception:
+            pass
+
+        try:
+            Gio.AppInfo.launch_default_for_uri(info.verification_uri, None)
+        except Exception:
+            try:
+                webbrowser.open(info.verification_uri)
+            except Exception:
+                pass
+
+        self._status_label.set_text(
+            f"Browser opened to {info.verification_uri}\n"
+            f"Enter one-time code:  {info.user_code}  (copied to clipboard)\n"
+            "Waiting for GitHub authorization..."
+        )
+
+    def _finish_browser_error(self, message: str) -> None:
+        self._spinner.stop()
+        self._browser_btn.set_sensitive(True)
+        self._cancel_browser_btn.set_visible(False)
+        self._status_label.set_text(message)
+
+    def _finish_browser_success(self, token: str, vr: VerifyResult) -> None:
+        self._cancel_browser_btn.set_visible(False)
+        self._browser_btn.set_sensitive(True)
+        label = self._label_row.get_text().strip()
+        self._finish_signin("github", "github.com", "https://github.com", label, token, True, vr)
 
     def _on_import_gh_cli(self, _btn: Gtk.Button) -> None:
         import shutil
