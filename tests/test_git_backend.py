@@ -1,0 +1,145 @@
+"""Unit and integration tests for softiva_git.git_backend and config_store."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from softiva_git import git_backend
+from softiva_git.config_store import ConfigStore
+
+
+class TestGitBackend(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = str(Path(self._tmp.name) / "repo")
+        res = git_backend.init_repo(self.repo, initial_branch="main")
+        self.assertTrue(res.ok, res.output)
+        git_backend.run_git(["config", "user.name", "Test User"], cwd=self.repo)
+        git_backend.run_git(["config", "user.email", "test@example.com"], cwd=self.repo)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_status_stage_commit_log_and_diff(self) -> None:
+        f = Path(self.repo) / "hello.txt"
+        f.write_text("line1\nline2\n", encoding="utf-8")
+
+        statuses = git_backend.get_status(self.repo)
+        self.assertEqual(len(statuses), 1)
+        self.assertTrue(statuses[0].untracked)
+
+        self.assertTrue(git_backend.stage_files(self.repo, ["hello.txt"]).ok)
+        statuses = git_backend.get_status(self.repo)
+        self.assertTrue(statuses[0].staged)
+
+        res = git_backend.commit(self.repo, "Initial commit")
+        self.assertTrue(res.ok, res.output)
+
+        f.write_text("line1\nline2-edited\nline3\n", encoding="utf-8")
+        diff_text = git_backend.get_diff(self.repo, "hello.txt")
+        self.assertIn("-line2", diff_text)
+        self.assertIn("+line2-edited", diff_text)
+
+        # Verify whole_file=True includes unchanged lines far from the change
+        big = Path(self.repo) / "big.txt"
+        big_lines = [f"row-{i}" for i in range(1, 31)]
+        big.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+        git_backend.stage_files(self.repo, ["big.txt"])
+        git_backend.commit(self.repo, "Add big.txt")
+        big_lines[14] = "row-15-changed"
+        big.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+
+        short_diff = git_backend.get_diff(self.repo, "big.txt", whole_file=False)
+        full_diff = git_backend.get_diff(self.repo, "big.txt", whole_file=True)
+        self.assertNotIn("row-1\n", short_diff)
+        self.assertIn("row-1\n", full_diff)
+        self.assertIn("row-30\n", full_diff)
+
+        rows = git_backend.parse_unified_diff(diff_text)
+        self.assertTrue(any(r.left_kind == "del" and r.right_kind == "add" for r in rows))
+
+        git_backend.stage_all(self.repo)
+        git_backend.commit(self.repo, "Edit hello")
+
+        commits = git_backend.get_log(self.repo)
+        self.assertEqual(len(commits), 3)
+        self.assertEqual(commits[0].subject, "Edit hello")
+        self.assertEqual(commits[2].subject, "Initial commit")
+
+        blame = git_backend.get_blame(self.repo, "hello.txt")
+        self.assertEqual(len(blame), 3)
+        self.assertEqual(blame[0].author, "Test User")
+
+    def test_branch_merge_tag_and_stash(self) -> None:
+        f = Path(self.repo) / "app.py"
+        f.write_text("v = 1\n", encoding="utf-8")
+        git_backend.stage_all(self.repo)
+        git_backend.commit(self.repo, "Base")
+
+        self.assertTrue(git_backend.create_branch(self.repo, "feature", checkout=True).ok)
+        f.write_text("v = 2\n", encoding="utf-8")
+        git_backend.stage_all(self.repo)
+        git_backend.commit(self.repo, "Feature work")
+
+        self.assertTrue(git_backend.checkout_branch(self.repo, "main").ok)
+        self.assertTrue(git_backend.merge_branch(self.repo, "feature", no_ff=True).ok)
+
+        commits = git_backend.get_log(self.repo)
+        self.assertEqual(len(commits), 3)
+        # Merge commit has 2 parents and valid graph edges
+        self.assertEqual(len(commits[0].parents), 2)
+        self.assertGreaterEqual(len(commits[0].edges), 2)
+
+        self.assertTrue(git_backend.create_tag(self.repo, "v1.0.0", message="Release 1.0").ok)
+        tags = git_backend.get_tags(self.repo)
+        self.assertEqual([t.name for t in tags], ["v1.0.0"])
+
+        # Stash save and pop
+        f.write_text("v = 99\n", encoding="utf-8")
+        self.assertTrue(git_backend.stash_save(self.repo, message="wip").ok)
+        stashes = git_backend.get_stashes(self.repo)
+        self.assertEqual(len(stashes), 1)
+        self.assertIn("wip", stashes[0].message)
+        self.assertTrue(git_backend.stash_pop(self.repo, stashes[0].ref).ok)
+        self.assertEqual(f.read_text(encoding="utf-8"), "v = 99\n")
+
+    def test_clone_and_derive_repo_name(self) -> None:
+        self.assertEqual(git_backend.derive_repo_name("https://github.com/org/my-app.git"), "my-app")
+        self.assertEqual(git_backend.derive_repo_name("git@github.com:org/my-app.git/"), "my-app")
+        self.assertEqual(git_backend.derive_repo_name("user@host:bare-repo.git"), "bare-repo")
+
+        # Create a commit in self.repo and clone it locally
+        f = Path(self.repo) / "readme.md"
+        f.write_text("# Test\n", encoding="utf-8")
+        git_backend.stage_all(self.repo)
+        git_backend.commit(self.repo, "Init")
+
+        dest = str(Path(self._tmp.name) / "nested" / "cloned")
+        progress_lines: list[str] = []
+        res = git_backend.clone_repo(self.repo, dest, progress_cb=progress_lines.append)
+        self.assertTrue(res.ok, res.output)
+        self.assertTrue((Path(dest) / "readme.md").exists())
+        self.assertIsNotNone(git_backend.find_repo_root(dest))
+
+        # Cloning into non-empty directory returns a clear error instead of raising
+        res_dup = git_backend.clone_repo(self.repo, dest)
+        self.assertFalse(res_dup.ok)
+        self.assertIn("not empty", res_dup.output)
+
+    def test_config_store(self) -> None:
+        cfg_dir = Path(self._tmp.name) / "cfg"
+        store = ConfigStore(config_dir=cfg_dir)
+        store.add_recent_repo(self.repo)
+        store.diff_mode = "side_by_side"
+        store.set_window_size(1100, 750)
+
+        reloaded = ConfigStore(config_dir=cfg_dir)
+        self.assertEqual(reloaded.last_repo, str(Path(self.repo).resolve()))
+        self.assertEqual(reloaded.diff_mode, "side_by_side")
+        self.assertEqual(reloaded.get_window_size(), (1100, 750))
+
+
+if __name__ == "__main__":
+    unittest.main()

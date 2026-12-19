@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+TARGET="${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS%%$'\n'*}"
+TARGET="${TARGET:-$PWD}"
+exec "$HOME/.local/bin/softiva-git" --command log "$TARGET"

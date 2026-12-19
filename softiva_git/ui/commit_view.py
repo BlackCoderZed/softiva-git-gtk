@@ -1,0 +1,472 @@
+"""TortoiseGit-style Commit & Check for Modifications view."""
+
+from __future__ import annotations
+
+import threading
+from typing import Callable
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import GLib, Gtk
+
+from .. import git_backend
+from ..config_store import ConfigStore
+from ..widgets.diff_view import DiffViewer
+from .dialogs import show_confirm, show_message
+
+
+class CommitView(Gtk.Box):
+    """Working tree status, staging, conflict resolution, commit & diff preview."""
+
+    def __init__(
+        self,
+        config: ConfigStore,
+        get_repo: Callable[[], str | None],
+        get_window: Callable[[], Gtk.Window],
+        on_repo_changed: Callable[[], None],
+    ) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self._config = config
+        self._get_repo = get_repo
+        self._get_window = get_window
+        self._on_repo_changed = on_repo_changed
+        self._statuses: list[git_backend.FileStatus] = []
+        self._last_diff_target: tuple[git_backend.FileStatus, bool] | None = None
+
+        # Action toolbar
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        toolbar.set_margin_start(8)
+        toolbar.set_margin_end(8)
+        toolbar.set_margin_top(6)
+
+        self._state_banner = Gtk.Label(label="")
+        self._state_banner.add_css_class("warning")
+        self._state_banner.set_visible(False)
+        toolbar.append(self._state_banner)
+
+        self._btn_stage_all = Gtk.Button(label="Stage All")
+        self._btn_stage_all.connect("clicked", self._on_stage_all)
+        toolbar.append(self._btn_stage_all)
+
+        self._btn_unstage_all = Gtk.Button(label="Unstage All")
+        self._btn_unstage_all.connect("clicked", self._on_unstage_all)
+        toolbar.append(self._btn_unstage_all)
+
+        self._btn_continue = Gtk.Button(label="Continue")
+        self._btn_continue.add_css_class("suggested-action")
+        self._btn_continue.set_visible(False)
+        self._btn_continue.connect("clicked", self._on_continue_op)
+        toolbar.append(self._btn_continue)
+
+        self._btn_abort = Gtk.Button(label="Abort")
+        self._btn_abort.add_css_class("destructive-action")
+        self._btn_abort.set_visible(False)
+        self._btn_abort.connect("clicked", self._on_abort_op)
+        toolbar.append(self._btn_abort)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        toolbar.append(spacer)
+
+        self._count_label = Gtk.Label(label="0 changes")
+        self._count_label.add_css_class("dim-label")
+        toolbar.append(self._count_label)
+
+        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh Status")
+        refresh_btn.connect("clicked", lambda *_: self.refresh())
+        toolbar.append(refresh_btn)
+
+        self.append(toolbar)
+
+        # Main split: left (files + commit box) | right (diff)
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_vexpand(True)
+        paned.set_hexpand(True)
+        paned.set_position(450)
+
+        left_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        left_box.set_margin_start(8)
+        left_box.set_margin_bottom(8)
+
+        # File lists paned vertically
+        files_paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        files_paned.set_vexpand(True)
+        files_paned.set_position(220)
+
+        # Staged section
+        staged_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        staged_hdr = Gtk.Label(label="Staged Changes (Will be committed)")
+        staged_hdr.set_xalign(0)
+        staged_hdr.add_css_class("heading")
+        staged_box.append(staged_hdr)
+
+        self._staged_list = Gtk.ListBox()
+        self._staged_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self._staged_list.add_css_class("boxed-list")
+        self._staged_list.connect("row-selected", self._on_staged_selected)
+        staged_scroll = Gtk.ScrolledWindow()
+        staged_scroll.set_child(self._staged_list)
+        staged_scroll.set_vexpand(True)
+        staged_box.append(staged_scroll)
+        files_paned.set_start_child(staged_box)
+
+        # Unstaged / Untracked / Conflicted section
+        unstaged_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        unstaged_hdr = Gtk.Label(label="Unstaged & Untracked Changes")
+        unstaged_hdr.set_xalign(0)
+        unstaged_hdr.add_css_class("heading")
+        unstaged_box.append(unstaged_hdr)
+
+        self._unstaged_list = Gtk.ListBox()
+        self._unstaged_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self._unstaged_list.add_css_class("boxed-list")
+        self._unstaged_list.connect("row-selected", self._on_unstaged_selected)
+        unstaged_scroll = Gtk.ScrolledWindow()
+        unstaged_scroll.set_child(self._unstaged_list)
+        unstaged_scroll.set_vexpand(True)
+        unstaged_box.append(unstaged_scroll)
+        files_paned.set_end_child(unstaged_box)
+
+        left_box.append(files_paned)
+
+        # Commit message & options box
+        commit_frame = Gtk.Frame()
+        commit_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        commit_inner.set_margin_start(8)
+        commit_inner.set_margin_end(8)
+        commit_inner.set_margin_top(8)
+        commit_inner.set_margin_bottom(8)
+
+        msg_hdr = Gtk.Label(label="Commit Message")
+        msg_hdr.set_xalign(0)
+        msg_hdr.add_css_class("heading")
+        commit_inner.append(msg_hdr)
+
+        self._msg_view = Gtk.TextView()
+        self._msg_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self._msg_view.set_top_margin(6)
+        self._msg_view.set_bottom_margin(6)
+        self._msg_view.set_left_margin(6)
+        self._msg_view.set_right_margin(6)
+        msg_scroll = Gtk.ScrolledWindow()
+        msg_scroll.set_min_content_height(88)
+        msg_scroll.set_child(self._msg_view)
+        commit_inner.append(msg_scroll)
+
+        opts_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self._amend_chk = Gtk.CheckButton(label="Amend last commit")
+        self._amend_chk.connect("toggled", self._on_amend_toggled)
+        opts_box.append(self._amend_chk)
+
+        self._signoff_chk = Gtk.CheckButton(label="Sign-off")
+        opts_box.append(self._signoff_chk)
+        commit_inner.append(opts_box)
+
+        actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        self._commit_btn = Gtk.Button(label="Commit")
+        self._commit_btn.add_css_class("suggested-action")
+        self._commit_btn.connect("clicked", lambda *_: self._do_commit(push_after=False))
+        actions_box.append(self._commit_btn)
+
+        self._commit_push_btn = Gtk.Button(label="Commit & Push")
+        self._commit_push_btn.connect("clicked", lambda *_: self._do_commit(push_after=True))
+        actions_box.append(self._commit_push_btn)
+        commit_inner.append(actions_box)
+
+        commit_frame.set_child(commit_inner)
+        left_box.append(commit_frame)
+
+        paned.set_start_child(left_box)
+
+        # Right: DiffViewer
+        self._diff_viewer = DiffViewer(
+            initial_mode=self._config.diff_mode,
+            initial_whole_file=self._config.diff_whole_file,
+            on_mode_changed=self._save_diff_mode,
+            on_whole_file_changed=self._on_whole_file_changed,
+        )
+        self._diff_viewer.set_margin_end(8)
+        self._diff_viewer.set_margin_bottom(8)
+        paned.set_end_child(self._diff_viewer)
+
+        self.append(paned)
+
+    def _save_diff_mode(self, mode: str) -> None:
+        self._config.diff_mode = mode
+
+    def _on_whole_file_changed(self, whole: bool) -> None:
+        self._config.diff_whole_file = whole
+        if self._last_diff_target is not None:
+            fs, staged = self._last_diff_target
+            self._load_diff(fs, staged=staged)
+
+    def refresh(self) -> None:
+        repo = self._get_repo()
+        if not repo:
+            self._clear_lists()
+            self._diff_viewer.clear("Open or clone a repository to begin.")
+            return
+
+        def worker():
+            summary = git_backend.get_repo_summary(repo)
+            statuses = git_backend.get_status(repo)
+            GLib.idle_add(self._apply_status, summary, statuses)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _clear_lists(self) -> None:
+        for lb in (self._staged_list, self._unstaged_list):
+            while child := lb.get_first_child():
+                lb.remove(child)
+
+    def _apply_status(self, summary: git_backend.RepoSummary, statuses: list[git_backend.FileStatus]) -> None:
+        self._statuses = statuses
+        self._clear_lists()
+
+        if summary.state in ("merge", "rebase", "cherry-pick", "revert"):
+            self._state_banner.set_text(f"In-progress {summary.state.upper()}")
+            self._state_banner.set_visible(True)
+            self._btn_abort.set_visible(summary.state in ("merge", "rebase"))
+            self._btn_continue.set_visible(summary.state == "rebase")
+        else:
+            self._state_banner.set_visible(False)
+            self._btn_abort.set_visible(False)
+            self._btn_continue.set_visible(False)
+
+        staged_count = 0
+        unstaged_count = 0
+
+        for fs in statuses:
+            if fs.staged:
+                staged_count += 1
+                self._staged_list.append(self._build_file_row(fs, is_staged=True))
+            if fs.unstaged or fs.untracked or fs.conflicted:
+                unstaged_count += 1
+                self._unstaged_list.append(self._build_file_row(fs, is_staged=False))
+
+        self._count_label.set_text(f"{staged_count} staged, {unstaged_count} unstaged")
+
+    def _build_file_row(self, fs: git_backend.FileStatus, is_staged: bool) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        row._file_status = fs  # type: ignore[attr-defined]
+        row._is_staged = is_staged  # type: ignore[attr-defined]
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        box.set_margin_start(8)
+        box.set_margin_end(6)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+
+        badge = Gtk.Label(label=fs.status_label[:3].upper())
+        badge.set_width_chars(4)
+        if fs.conflicted:
+            badge.add_css_class("error")
+        elif fs.untracked:
+            badge.add_css_class("accent")
+        elif is_staged:
+            badge.add_css_class("success")
+        else:
+            badge.add_css_class("warning")
+        box.append(badge)
+
+        lbl = Gtk.Label(label=fs.path if not fs.orig_path else f"{fs.orig_path} → {fs.path}")
+        lbl.set_xalign(0)
+        lbl.set_hexpand(True)
+        lbl.set_ellipsize(3)  # Pango.EllipsizeMode.END
+        box.append(lbl)
+
+        if fs.conflicted and not is_staged:
+            ours_btn = Gtk.Button(label="Ours", tooltip_text="Resolve using current branch (ours)")
+            ours_btn.add_css_class("flat")
+            ours_btn.connect("clicked", lambda *_: self._resolve(fs.path, "ours"))
+            box.append(ours_btn)
+
+            theirs_btn = Gtk.Button(label="Theirs", tooltip_text="Resolve using incoming branch (theirs)")
+            theirs_btn.add_css_class("flat")
+            theirs_btn.connect("clicked", lambda *_: self._resolve(fs.path, "theirs"))
+            box.append(theirs_btn)
+        elif is_staged:
+            unstage_btn = Gtk.Button(icon_name="list-remove-symbolic", tooltip_text="Unstage file")
+            unstage_btn.add_css_class("flat")
+            unstage_btn.connect("clicked", lambda *_: self._unstage([fs.path]))
+            box.append(unstage_btn)
+        else:
+            stage_btn = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Stage file")
+            stage_btn.add_css_class("flat")
+            stage_btn.connect("clicked", lambda *_: self._stage([fs.path]))
+            box.append(stage_btn)
+
+            discard_btn = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text="Discard changes")
+            discard_btn.add_css_class("flat")
+            discard_btn.connect("clicked", lambda *_: self._discard(fs))
+            box.append(discard_btn)
+
+        row.set_child(box)
+        return row
+
+    def _on_staged_selected(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
+        if row is None:
+            return
+        self._unstaged_list.unselect_all()
+        self._load_diff(row._file_status, staged=True)  # type: ignore[attr-defined]
+
+    def _on_unstaged_selected(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
+        if row is None:
+            return
+        self._staged_list.unselect_all()
+        fs = row._file_status  # type: ignore[attr-defined]
+        self._load_diff(fs, staged=False)
+
+    def _load_diff(self, fs: git_backend.FileStatus, staged: bool) -> None:
+        repo = self._get_repo()
+        if not repo:
+            return
+        self._last_diff_target = (fs, staged)
+        whole = self._diff_viewer.whole_file
+        mode_tag = "Staged" if staged else ("Untracked" if fs.untracked else "Working Tree")
+        title = f"{fs.path} ({mode_tag})"
+
+        def worker():
+            txt = git_backend.get_diff(repo, fs.path, staged=staged, untracked=fs.untracked, whole_file=whole)
+            GLib.idle_add(self._diff_viewer.set_diff, txt, title)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _stage(self, paths: list[str]) -> None:
+        repo = self._get_repo()
+        if not repo:
+            return
+        res = git_backend.stage_files(repo, paths)
+        if not res.ok:
+            show_message(self._get_window(), "Stage Failed", res.output)
+        self.refresh()
+
+    def _unstage(self, paths: list[str]) -> None:
+        repo = self._get_repo()
+        if not repo:
+            return
+        res = git_backend.unstage_files(repo, paths)
+        if not res.ok:
+            show_message(self._get_window(), "Unstage Failed", res.output)
+        self.refresh()
+
+    def _on_stage_all(self, _btn: Gtk.Button) -> None:
+        repo = self._get_repo()
+        if not repo:
+            return
+        res = git_backend.stage_all(repo)
+        if not res.ok:
+            show_message(self._get_window(), "Stage All Failed", res.output)
+        self.refresh()
+
+    def _on_unstage_all(self, _btn: Gtk.Button) -> None:
+        repo = self._get_repo()
+        if not repo:
+            return
+        res = git_backend.unstage_all(repo)
+        if not res.ok:
+            show_message(self._get_window(), "Unstage All Failed", res.output)
+        self.refresh()
+
+    def _discard(self, fs: git_backend.FileStatus) -> None:
+        repo = self._get_repo()
+        if not repo:
+            return
+        action_desc = "Delete untracked file" if fs.untracked else "Discard working tree changes for"
+
+        def confirmed():
+            res = git_backend.discard_changes(repo, [fs.path], remove_untracked=fs.untracked)
+            if not res.ok:
+                show_message(self._get_window(), "Discard Failed", res.output)
+            self.refresh()
+
+        show_confirm(
+            self._get_window(),
+            "Discard Changes",
+            f"{action_desc} '{fs.path}'? This cannot be undone.",
+            confirm_label="Discard",
+            destructive=True,
+            on_confirm=confirmed,
+        )
+
+    def _resolve(self, path: str, strategy: str) -> None:
+        repo = self._get_repo()
+        if not repo:
+            return
+        res = git_backend.resolve_conflict(repo, path, strategy)
+        if not res.ok:
+            show_message(self._get_window(), "Resolve Failed", res.output)
+        self.refresh()
+
+    def _on_continue_op(self, _btn: Gtk.Button) -> None:
+        repo = self._get_repo()
+        if not repo:
+            return
+        res = git_backend.rebase_continue(repo)
+        if not res.ok:
+            show_message(self._get_window(), "Rebase Continue", res.output)
+        self._on_repo_changed()
+
+    def _on_abort_op(self, _btn: Gtk.Button) -> None:
+        repo = self._get_repo()
+        if not repo:
+            return
+        summary = git_backend.get_repo_summary(repo)
+        res = git_backend.rebase_abort(repo) if summary.state == "rebase" else git_backend.merge_abort(repo)
+        if not res.ok:
+            show_message(self._get_window(), "Abort Failed", res.output)
+        self._on_repo_changed()
+
+    def _on_amend_toggled(self, chk: Gtk.CheckButton) -> None:
+        repo = self._get_repo()
+        if not repo or not chk.get_active():
+            return
+        buf = self._msg_view.get_buffer()
+        start, end = buf.get_bounds()
+        if not buf.get_text(start, end, False).strip():
+            last_msg = git_backend.get_last_commit_message(repo)
+            if last_msg:
+                buf.set_text(last_msg)
+
+    def _do_commit(self, push_after: bool = False) -> None:
+        repo = self._get_repo()
+        if not repo:
+            return
+        buf = self._msg_view.get_buffer()
+        start, end = buf.get_bounds()
+        message = buf.get_text(start, end, False).strip()
+        if not message:
+            show_message(self._get_window(), "Commit Message Required", "Please enter a commit message.")
+            return
+
+        amend = self._amend_chk.get_active()
+        signoff = self._signoff_chk.get_active()
+
+        self._commit_btn.set_sensitive(False)
+        self._commit_push_btn.set_sensitive(False)
+
+        def worker():
+            res = git_backend.commit(repo, message, amend=amend, signoff=signoff)
+            push_res = None
+            if res.ok and push_after:
+                push_res = git_backend.push(repo)
+            GLib.idle_add(self._finish_commit, res, push_res)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_commit(self, res: git_backend.GitResult, push_res: git_backend.GitResult | None) -> None:
+        self._commit_btn.set_sensitive(True)
+        self._commit_push_btn.set_sensitive(True)
+        if not res.ok:
+            show_message(self._get_window(), "Commit Failed", res.output)
+            return
+
+        self._msg_view.get_buffer().set_text("")
+        self._amend_chk.set_active(False)
+
+        if push_res is not None and not push_res.ok:
+            show_message(self._get_window(), "Committed, but Push Failed", push_res.output)
+
+        self._on_repo_changed()
