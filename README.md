@@ -4,7 +4,7 @@ A native Linux **TortoiseGit-inspired Git GUI** built with **Python 3**, **GTK 4
 
 ## Features
 
-- **Commit & Check for Modifications**: Stage/unstage individual files or all changes, discard changes, resolve merge conflicts (`Ours` / `Theirs`), amend last commit, sign-off, Commit & Push.
+- **Commit & Check for Modifications**: Stage/unstage individual files or all changes, discard changes, resolve merge conflicts with an editable merge view, amend last commit, sign-off, Commit & Push.
 - **Unified & Side-by-Side Diff Viewer**: Syntax-colored diffs with synchronized scrolling and line numbers.
 - **Show Log**: Cairo-rendered commit graph, branch/tag/HEAD badges, message search, changed-files list, diff preview, and commit actions (Checkout, Create Branch, Create Tag, Cherry-Pick, Revert, Reset Soft/Mixed/Hard).
 - **Branches & Tags**: Create branch, Switch/Checkout, Merge, Rebase, Delete branch (safe & force), Create/Delete tags.

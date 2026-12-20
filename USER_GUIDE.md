@@ -88,6 +88,7 @@ Click the **Repository menu** button in the top-left of the HeaderBar to:
 **Ours** on the left highlights changes in red. **Theirs** on the right highlights changes in green. The panes show the two versions Git saved in the index before you edited the file. During a merge, Ours is the current branch and Theirs is the incoming branch. During a rebase, Ours is the result built on the target branch so far and Theirs is the commit being replayed.
 
 - Choose **Use Ours** or **Use Theirs** to replace the **entire file** and stage it. This discards any edits you made to that file. If one side deleted it, **Accept Deletion** removes the file and stages the removal.
+- Choose **Open Merge Editor** to compare both versions and edit a merged result. The editor keeps non-conflicting changes, lets you combine each conflict section in either order, and lets you insert selected lines from either side. Click **Stage Resolution** when the result is ready.
 - To keep parts of both versions, edit the file in your editor, remove the conflict markers, save it, then choose **Mark Resolved**.
 - Review the confirmation before proceeding. **Cancel** leaves the working file and index unchanged. Once all conflicts are resolved, commit the merge or continue the rebase.
 

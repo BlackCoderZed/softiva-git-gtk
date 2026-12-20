@@ -74,6 +74,11 @@ class DiffViewer(Gtk.Box):
         self._manual.connect("clicked", self._on_resolve, "manual")
         self._manual.set_visible(False)
         bar.append(self._manual)
+        self._merge_editor = Gtk.Button(label="Open Merge Editor")
+        self._merge_editor.set_tooltip_text("Combine or edit lines from both sides")
+        self._merge_editor.connect("clicked", self._on_resolve, "editor")
+        self._merge_editor.set_visible(False)
+        bar.append(self._merge_editor)
         self.append(bar)
 
         # Stack for unified vs side-by-side
@@ -217,10 +222,15 @@ class DiffViewer(Gtk.Box):
         if self._resolve:
             self._resolve(strategy)
 
-    def _set_conflict_mode(self, resolve: Callable[[str], None] | None) -> None:
+    def _set_conflict_mode(
+        self,
+        resolve: Callable[[str], None] | None,
+        can_combine: bool = False,
+    ) -> None:
         self._resolve = resolve
         active = resolve is not None
         self._manual.set_visible(active)
+        self._merge_editor.set_visible(active and can_combine)
         self._btn_whole.set_visible(not active)
         self._mode_box.set_visible(not active)
         for header in self._side_headers:
@@ -237,7 +247,7 @@ class DiffViewer(Gtk.Box):
         for button, side, version in zip(self._side_buttons, ("Ours", "Theirs"), versions):
             button.set_label(f"Use {side}" if version else "Accept Deletion")
             button.set_sensitive(version is None or version.mode != "160000")
-        self._set_conflict_mode(resolve)
+        self._set_conflict_mode(resolve, can_combine=comparison.can_combine)
         self._render_side_by_side(comparison.rows)
         first_change = next((i for i, row in enumerate(comparison.rows) if row.left_kind != "context"), 0)
         for view in (self._left_view, self._right_view):

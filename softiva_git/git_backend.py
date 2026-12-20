@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -530,12 +531,24 @@ class ConflictVersion:
 @dataclass
 class ConflictComparison:
     path: str
+    base: ConflictVersion | None
     ours: ConflictVersion | None
     theirs: ConflictVersion | None
     rows: list[SideBySideRow]
+    can_combine: bool = False
 
 
-def _conflict_versions(repo_path: str, path: str) -> tuple[ConflictVersion | None, ConflictVersion | None]:
+@dataclass
+class ConflictResolutionData:
+    ours_text: str
+    theirs_text: str
+    ours_first_text: str
+    theirs_first_text: str
+
+
+def _conflict_versions(
+    repo_path: str, path: str,
+) -> tuple[ConflictVersion | None, ConflictVersion | None, ConflictVersion | None]:
     """An absent stage means deletion only if this exact path is unmerged."""
     result = run_git(["--literal-pathspecs", "ls-files", "-u", "-z", "--", path], cwd=repo_path)
     if not result.ok:
@@ -548,7 +561,7 @@ def _conflict_versions(repo_path: str, path: str) -> tuple[ConflictVersion | Non
             stages[stage] = ConflictVersion(mode, oid)
     if not stages:
         raise ValueError(f"{path} is no longer conflicted. Refresh the file list.")
-    return stages.get("2"), stages.get("3")
+    return stages.get("1"), stages.get("2"), stages.get("3")
 
 
 def _conflict_lines(repo_path: str, version: ConflictVersion | None) -> tuple[str, list[str]]:
@@ -580,7 +593,8 @@ def _conflict_lines(repo_path: str, version: ConflictVersion | None) -> tuple[st
 
 def get_conflict_comparison(repo_path: str, path: str) -> ConflictComparison:
     """Compare index stages 2 and 3 without reading or rewriting the working file."""
-    ours, theirs = _conflict_versions(repo_path, path)
+    base, ours, theirs = _conflict_versions(repo_path, path)
+    base_info, _base_lines = _conflict_lines(repo_path, base)
     left_info, left = _conflict_lines(repo_path, ours)
     right_info, right = _conflict_lines(repo_path, theirs)
     rows = []
@@ -597,7 +611,179 @@ def get_conflict_comparison(repo_path: str, path: str) -> ConflictComparison:
                 right[ri].rstrip("\n") if ri < end_j else "",
                 "empty" if ri >= end_j else "context" if op == "equal" else "add",
             ))
-    return ConflictComparison(path, ours, theirs, rows)
+    versions = [version for version in (base, ours, theirs) if version is not None]
+    summaries = [base_info, left_info, right_info]
+    can_combine = (
+        ours is not None
+        and theirs is not None
+        and all(version.mode in ("100644", "100755") for version in versions)
+        and not any(
+            summary.startswith(("Binary file", "Submodule ", "Too large", "Too many lines"))
+            for summary in summaries
+        )
+    )
+    return ConflictComparison(path, base, ours, theirs, rows, can_combine)
+
+
+def _read_blob_bytes(repo_path: str, version: ConflictVersion) -> bytes:
+    command, env = _build_git_command_and_env(["cat-file", "blob", version.oid])
+    try:
+        result = subprocess.run(
+            command,
+            cwd=repo_path,
+            env=env,
+            capture_output=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Timed out reading a conflict version.") from exc
+    except OSError as exc:
+        raise ValueError(f"Unable to read a conflict version: {exc}") from exc
+    if result.returncode:
+        message = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(message or "Unable to read a conflict version.")
+    return result.stdout
+
+
+def _combine_conflict_markers(merged: bytes, ours_first: bool) -> bytes:
+    start_marker = b"<" * 20
+    separator = b"=" * 20
+    end_marker = b">" * 20
+    output: list[bytes] = []
+    ours_lines: list[bytes] = []
+    theirs_lines: list[bytes] = []
+    state = "outside"
+
+    lines = merged.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if state == "outside":
+            if line.startswith(start_marker):
+                ours_lines = []
+                theirs_lines = []
+                state = "ours"
+            else:
+                output.append(line)
+        elif state == "ours":
+            if line.startswith(separator):
+                state = "theirs"
+            else:
+                ours_lines.append(line)
+        elif state == "theirs":
+            if line.startswith(end_marker):
+                first, second = (ours_lines, theirs_lines) if ours_first else (theirs_lines, ours_lines)
+                combined = b"".join(first)
+                other = b"".join(second)
+                if combined and other and not combined.endswith((b"\n", b"\r")):
+                    combined += b"\n"
+                combined += other
+                if index + 1 < len(lines) and combined and not combined.endswith((b"\n", b"\r")):
+                    combined += b"\n"
+                output.append(combined)
+                state = "outside"
+            else:
+                theirs_lines.append(line)
+
+    if state != "outside":
+        raise ValueError("Unable to combine conflict sections.")
+    return b"".join(output)
+
+
+def _merge_conflict_versions(
+    repo_path: str,
+    base: ConflictVersion | None,
+    ours: ConflictVersion,
+    theirs: ConflictVersion,
+    ours_first: bool,
+) -> bytes:
+    ours_content = _read_blob_bytes(repo_path, ours)
+    theirs_content = _read_blob_bytes(repo_path, theirs)
+    base_content = _read_blob_bytes(repo_path, base) if base is not None else b""
+    if any(b"\0" in content for content in (ours_content, base_content, theirs_content)):
+        raise ValueError("Binary conflicts cannot be combined in the merge editor.")
+
+    with tempfile.TemporaryDirectory(prefix="softiva-merge-") as directory:
+        root = Path(directory)
+        ours_path = root / "ours"
+        base_path = root / "base"
+        theirs_path = root / "theirs"
+        ours_path.write_bytes(ours_content)
+        base_path.write_bytes(base_content)
+        theirs_path.write_bytes(theirs_content)
+        command, env = _build_git_command_and_env([
+            "merge-file",
+            "-p",
+            "--marker-size=20",
+            "-L", "Ours",
+            "-L", "Base",
+            "-L", "Theirs",
+            str(ours_path),
+            str(base_path),
+            str(theirs_path),
+        ])
+        try:
+            result = subprocess.run(
+                command,
+                cwd=repo_path,
+                env=env,
+                capture_output=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Timed out combining conflict changes.") from exc
+        except OSError as exc:
+            raise ValueError(f"Unable to combine conflict changes: {exc}") from exc
+        if result.returncode not in (0, 1):
+            message = result.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(message or "Unable to combine conflict changes.")
+        return _combine_conflict_markers(result.stdout, ours_first)
+
+
+def get_conflict_resolution_data(
+    repo_path: str, expected: ConflictComparison,
+) -> ConflictResolutionData:
+    base, ours, theirs = _conflict_versions(repo_path, expected.path)
+    if (expected.base, expected.ours, expected.theirs) != (base, ours, theirs):
+        raise ValueError("The conflict changed. Refresh and compare again.")
+    if not expected.can_combine or ours is None or theirs is None:
+        raise ValueError("This conflict cannot be combined in the merge editor.")
+    try:
+        ours_text = _read_blob_bytes(repo_path, ours).decode("utf-8")
+        theirs_text = _read_blob_bytes(repo_path, theirs).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("This conflict contains text that the merge editor cannot represent.") from exc
+    ours_first = _merge_conflict_versions(repo_path, base, ours, theirs, ours_first=True)
+    theirs_first = _merge_conflict_versions(repo_path, base, ours, theirs, ours_first=False)
+    try:
+        ours_first_text = ours_first.decode("utf-8")
+        theirs_first_text = theirs_first.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("The merged result contains text that the editor cannot represent.") from exc
+    return ConflictResolutionData(
+        ours_text=ours_text,
+        theirs_text=theirs_text,
+        ours_first_text=ours_first_text,
+        theirs_first_text=theirs_first_text,
+    )
+
+
+def write_conflict_resolution(
+    repo_path: str, expected: ConflictComparison, content: str,
+) -> GitResult:
+    try:
+        base, ours, theirs = _conflict_versions(repo_path, expected.path)
+    except ValueError as exc:
+        return GitResult(False, 1, "", str(exc))
+    if (expected.base, expected.ours, expected.theirs) != (base, ours, theirs):
+        return GitResult(False, 1, "", "The conflict changed. Refresh and compare again.")
+
+    target = Path(repo_path) / expected.path
+    if target.is_symlink():
+        return GitResult(False, 1, "", "Cannot write a merge result over a symbolic link.")
+    try:
+        target.write_text(content, encoding="utf-8")
+    except OSError as exc:
+        return GitResult(False, 1, "", f"Unable to write the merge result: {exc}")
+    return resolve_conflict(repo_path, expected.path, "manual", expected=expected)
 
 
 def resolve_conflict(
@@ -606,10 +792,10 @@ def resolve_conflict(
     if strategy not in ("ours", "theirs", "manual"):
         return GitResult(False, 1, "", f"Invalid strategy: {strategy}")
     try:
-        ours, theirs = _conflict_versions(repo_path, path)
+        base, ours, theirs = _conflict_versions(repo_path, path)
     except ValueError as exc:
         return GitResult(False, 1, "", str(exc))
-    if expected and (expected.path, expected.ours, expected.theirs) != (path, ours, theirs):
+    if expected and (expected.path, expected.base, expected.ours, expected.theirs) != (path, base, ours, theirs):
         return GitResult(False, 1, "", "The conflict changed. Refresh and compare again.")
     if strategy == "manual":
         check = run_git(["--literal-pathspecs", "diff", "--check", "--", path], cwd=repo_path)

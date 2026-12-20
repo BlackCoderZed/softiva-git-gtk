@@ -59,6 +59,39 @@ class TestGitBackend(unittest.TestCase):
         self.assertFalse(git_backend.resolve_conflict(self.repo, path.name, "ours", expected=preview).ok)
         self.assertEqual(path.read_text(), "manual edits\n")
 
+    def test_conflict_merge_editor_combines_conflict_lines_in_either_order(self) -> None:
+        base = b"head\nline two\nline three\nconflict\nline five\nline six\ntail\n"
+        ours = b"head\nline two\nline three\nours\nline five\nline six\ntail ours\n"
+        theirs = b"head theirs\nline two\nline three\ntheirs\nline five\nline six\ntail\n"
+        path = self._make_conflict(ours, theirs, base=base)
+
+        comparison = git_backend.get_conflict_comparison(self.repo, path.name)
+        self.assertTrue(comparison.can_combine)
+        data = git_backend.get_conflict_resolution_data(self.repo, comparison)
+        self.assertEqual(
+            data.ours_first_text,
+            "head theirs\nline two\nline three\nours\ntheirs\nline five\nline six\ntail ours\n",
+        )
+        self.assertEqual(
+            data.theirs_first_text,
+            "head theirs\nline two\nline three\ntheirs\nours\nline five\nline six\ntail ours\n",
+        )
+
+        result = git_backend.write_conflict_resolution(self.repo, comparison, data.theirs_first_text)
+        self.assertTrue(result.ok, result.output)
+        self.assertEqual(path.read_text(), data.theirs_first_text)
+        status = git_backend.get_status(self.repo)[0]
+        self.assertTrue(status.staged)
+        self.assertFalse(status.conflicted)
+
+    def test_conflict_merge_editor_combines_add_add_conflict(self) -> None:
+        path = self._make_conflict(b"ours\n", b"theirs\n", base=None)
+        comparison = git_backend.get_conflict_comparison(self.repo, path.name)
+        self.assertTrue(comparison.can_combine)
+        data = git_backend.get_conflict_resolution_data(self.repo, comparison)
+        self.assertEqual(data.ours_first_text, "ours\ntheirs\n")
+        self.assertEqual(data.theirs_first_text, "theirs\nours\n")
+
     def test_add_add_conflict_rejects_markers_and_accepts_theirs(self) -> None:
         path = self._make_conflict(b"ours\n", b"theirs\n", base=None)
         preview = git_backend.get_conflict_comparison(self.repo, path.name)
@@ -91,6 +124,7 @@ class TestGitBackend(unittest.TestCase):
     def test_binary_conflict_accept_ours(self) -> None:
         path = self._make_conflict(b"ours\0\xff", b"theirs\0\xff")
         preview = git_backend.get_conflict_comparison(self.repo, path.name)
+        self.assertFalse(preview.can_combine)
         self.assertIn("Binary file", preview.rows[0].left_text)
         self.assertNotEqual(preview.rows[0].left_text, preview.rows[0].right_text)
         result = git_backend.resolve_conflict(self.repo, path.name, "ours", expected=preview)

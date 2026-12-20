@@ -14,6 +14,7 @@ from gi.repository import GLib, Gtk
 from .. import git_backend
 from ..config_store import ConfigStore
 from ..widgets.diff_view import DiffViewer
+from .conflict_resolution import ConflictResolutionWindow
 from .dialogs import show_confirm, show_message
 
 
@@ -507,6 +508,20 @@ class CommitView(Gtk.Box):
 
     def _resolve(self, repo: str, comparison: git_backend.ConflictComparison, strategy: str) -> None:
         path = comparison.path
+        if strategy == "editor":
+            try:
+                data = git_backend.get_conflict_resolution_data(repo, comparison)
+            except (ValueError, UnicodeDecodeError) as exc:
+                show_message(self._get_window(), "Merge Editor Unavailable", str(exc))
+                return
+            ConflictResolutionWindow(
+                self._get_window(),
+                path,
+                data,
+                on_apply=lambda content: self._stage_editor_resolution(repo, comparison, content),
+            ).present()
+            return
+
         if strategy == "manual":
             action = "Mark Resolved"
             message = f"Stage your saved changes to ‘{path}’? Check that you removed all conflict markers."
@@ -532,6 +547,23 @@ class CommitView(Gtk.Box):
             self._get_window(), "Resolve Conflict", message, confirm_label=action,
             destructive=strategy != "manual", on_confirm=confirmed,
         )
+
+    def _stage_editor_resolution(
+        self,
+        repo: str,
+        comparison: git_backend.ConflictComparison,
+        content: str,
+    ) -> bool:
+        if repo != self._get_repo():
+            return False
+        res = git_backend.write_conflict_resolution(repo, comparison, content)
+        if not res.ok:
+            show_message(self._get_window(), "Resolve Failed", res.output)
+            return False
+        self._last_diff_target = None
+        self._diff_viewer.clear(f"Resolved {comparison.path}.")
+        self._on_repo_changed()
+        return True
 
     def _on_continue_op(self, _btn: Gtk.Button) -> None:
         repo = self._get_repo()
