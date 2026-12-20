@@ -17,6 +17,13 @@ from ..widgets.diff_view import DiffViewer
 from .dialogs import show_confirm, show_message
 
 
+def _has_diff_target(statuses: list[git_backend.FileStatus], path: str) -> bool:
+    return any(
+        fs.path == path and (fs.staged or fs.unstaged or fs.untracked or fs.conflicted)
+        for fs in statuses
+    )
+
+
 class CommitView(Gtk.Box):
     """Working tree status, staging, conflict resolution, commit & diff preview."""
 
@@ -279,6 +286,11 @@ class CommitView(Gtk.Box):
                 lb.remove(child)
 
     def _apply_status(self, summary: git_backend.RepoSummary, statuses: list[git_backend.FileStatus]) -> None:
+        if self._last_diff_target is not None:
+            selected, _staged = self._last_diff_target
+            if not _has_diff_target(statuses, selected.path):
+                self._last_diff_target = None
+                self._diff_viewer.clear()
         if self._last_diff_target and self._last_diff_target[0].conflicted:
             self._last_diff_target = None
             self._diff_viewer.clear()
