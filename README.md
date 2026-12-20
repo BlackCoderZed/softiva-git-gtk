@@ -18,11 +18,15 @@ A native Linux **TortoiseGit-inspired Git GUI** built with **Python 3**, **GTK 4
 
 See [USER_GUIDE.md](USER_GUIDE.md) for full instructions on signing in (Git, GitHub, GitLab, Private GitLab), cloning, committing, viewing logs, branching, syncing, stashing, and blame.
 
+Run all commands below from the root of your Softiva Git checkout, the folder containing `README.md` and `integration/`.
+
 ## Running
 
 ```bash
-python3 -m softiva_git.main [path] [--command commit|log|branches|sync|stash|blame|clone|init]
+python3 -m softiva_git.main
 ```
+
+You can also pass a repository path or a file inside it as the first argument. Use `--command` to choose a view (`commit`, `log`, `branches`, `sync`, `stash`, `blame`, `clone`, or `init`).
 
 ## Installing Launcher & File Manager Scripts
 

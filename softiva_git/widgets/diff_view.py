@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 import gi
 
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, Pango
 
-from ..git_backend import parse_unified_diff
+from ..git_backend import ConflictComparison, SideBySideRow, parse_unified_diff
 
 
 class DiffViewer(Gtk.Box):
@@ -26,6 +28,7 @@ class DiffViewer(Gtk.Box):
         self._whole_file = bool(initial_whole_file)
         self._on_mode_changed = on_mode_changed
         self._on_whole_file_changed = on_whole_file_changed
+        self._resolve: Callable[[str], None] | None = None
 
         # Header bar
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -65,6 +68,11 @@ class DiffViewer(Gtk.Box):
         mode_box.append(self._btn_unified)
         mode_box.append(self._btn_side)
         bar.append(mode_box)
+        self._mode_box = mode_box
+        self._manual = Gtk.Button(label="Mark Resolved", tooltip_text="Stage the file you edited on disk")
+        self._manual.connect("clicked", self._on_resolve, "manual")
+        self._manual.set_visible(False)
+        bar.append(self._manual)
         self.append(bar)
 
         # Stack for unified vs side-by-side
@@ -119,9 +127,29 @@ class DiffViewer(Gtk.Box):
         vadj_left.connect("value-changed", sync_l)
         vadj_right.connect("value-changed", sync_r)
 
-        paned.set_start_child(left_scroll)
-        paned.set_end_child(right_scroll)
-        paned.set_position(420)
+        self._side_headers = []
+        self._side_buttons = []
+        header_width = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        for name, scroll in (("Ours", left_scroll), ("Theirs", right_scroll)):
+            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            header = Gtk.Box(spacing=6, margin_start=8, margin_end=8)
+            label = Gtk.Label(label=name, xalign=0, hexpand=True)
+            label.add_css_class("heading")
+            header.append(label)
+            button = Gtk.Button()
+            button.connect("clicked", self._on_resolve, name.lower())
+            header.append(button)
+            header_width.add_widget(header)
+            header.set_visible(False)
+            self._side_headers.append(header)
+            self._side_buttons.append(button)
+            column.append(header)
+            column.append(scroll)
+            if name == "Ours":
+                paned.set_start_child(column)
+            else:
+                paned.set_end_child(column)
+        self._paned = paned
         self._stack.add_named(paned, "side_by_side")
 
         self.append(self._stack)
@@ -145,6 +173,8 @@ class DiffViewer(Gtk.Box):
         buf.create_tag("header", foreground="#8b949e", weight=700)
         buf.create_tag("lineno", foreground="#6e7681")
         buf.create_tag("empty", background="rgba(128, 128, 128, 0.10)")
+        buf.create_tag("ours", paragraph_background="rgba(248, 81, 73, 0.20)")
+        buf.create_tag("theirs", paragraph_background="rgba(46, 160, 67, 0.20)")
         return tv
 
     @property
@@ -167,17 +197,52 @@ class DiffViewer(Gtk.Box):
             self._on_mode_changed(self._mode)
 
     def set_diff(self, diff_text: str, title: str = "Diff Preview") -> None:
+        self._set_conflict_mode(None)
         self._title_label.set_text(title)
         self._title_label.set_tooltip_text(title)
         self._diff_text = diff_text or ""
         self._render()
 
     def clear(self, placeholder: str = "Select a file to view diff.") -> None:
+        self._set_conflict_mode(None)
         self._title_label.set_text("Diff Preview")
         self._title_label.set_tooltip_text(None)
         self._diff_text = ""
         for tv in (self._unified_view, self._left_view, self._right_view):
             tv.get_buffer().set_text(placeholder)
+
+    def _on_resolve(self, _button: Gtk.Button, strategy: str) -> None:
+        if self._resolve:
+            self._resolve(strategy)
+
+    def _set_conflict_mode(self, resolve: Callable[[str], None] | None) -> None:
+        self._resolve = resolve
+        active = resolve is not None
+        self._manual.set_visible(active)
+        self._btn_whole.set_visible(not active)
+        self._mode_box.set_visible(not active)
+        for header in self._side_headers:
+            header.set_visible(active)
+        self._paned.set_shrink_start_child(not active)
+        self._paned.set_shrink_end_child(not active)
+        self._stack.set_visible_child_name("side_by_side" if active else self._mode)
+
+    def set_conflict(self, comparison: ConflictComparison, resolve: Callable[[str], None]) -> None:
+        self._diff_text = ""
+        self._title_label.set_text(f"Conflict · {comparison.path}")
+        self._title_label.set_tooltip_text(comparison.path)
+        versions = (comparison.ours, comparison.theirs)
+        for button, side, version in zip(self._side_buttons, ("Ours", "Theirs"), versions):
+            button.set_label(f"Use {side}" if version else "Accept Deletion")
+            button.set_sensitive(version is None or version.mode != "160000")
+        self._set_conflict_mode(resolve)
+        self._render_side_by_side(comparison.rows)
+        first_change = next((i for i, row in enumerate(comparison.rows) if row.left_kind != "context"), 0)
+        for view in (self._left_view, self._right_view):
+            buf = view.get_buffer()
+            _, start = buf.get_iter_at_line(first_change)
+            buf.place_cursor(start)
+            view.scroll_to_mark(buf.get_insert(), 0, True, 0, 0.3)
 
     def _render(self) -> None:
         if not self._diff_text.strip():
@@ -187,7 +252,7 @@ class DiffViewer(Gtk.Box):
         if self._mode == "unified":
             self._render_unified()
         else:
-            self._render_side_by_side()
+            self._render_side_by_side(parse_unified_diff(self._diff_text))
 
     def _render_unified(self) -> None:
         buf = self._unified_view.get_buffer()
@@ -208,34 +273,32 @@ class DiffViewer(Gtk.Box):
             else:
                 buf.insert(it, line)
 
-    def _render_side_by_side(self) -> None:
-        rows = parse_unified_diff(self._diff_text)
+    def _render_side_by_side(self, rows: list[SideBySideRow]) -> None:
         lbuf = self._left_view.get_buffer()
         rbuf = self._right_view.get_buffer()
         lbuf.set_text("")
         rbuf.set_text("")
         lit = lbuf.get_start_iter()
         rit = rbuf.get_start_iter()
+        left_tags = {"del": "ours" if self._resolve else "del", "header": "hunk", "empty": "empty"}
+        right_tags = {"add": "theirs" if self._resolve else "add", "header": "hunk", "empty": "empty"}
 
         for row in rows:
             lnum = f"{row.left_no:>4} │ " if row.left_no is not None else "     │ "
             rnum = f"{row.right_no:>4} │ " if row.right_no is not None else "     │ "
 
-            lbuf.insert_with_tags_by_name(lit, lnum, "lineno")
-            rbuf.insert_with_tags_by_name(rit, rnum, "lineno")
+            l_tag = left_tags.get(row.left_kind)
+            r_tag = right_tags.get(row.right_kind)
 
-            l_tag = {"del": "del", "header": "hunk", "empty": "empty"}.get(row.left_kind)
-            r_tag = {"add": "add", "header": "hunk", "empty": "empty"}.get(row.right_kind)
-
-            l_text = row.left_text + "\n"
-            r_text = row.right_text + "\n"
-
-            if l_tag:
-                lbuf.insert_with_tags_by_name(lit, l_text, l_tag)
-            else:
-                lbuf.insert(lit, l_text)
-
-            if r_tag:
-                rbuf.insert_with_tags_by_name(rit, r_text, r_tag)
-            else:
-                rbuf.insert(rit, r_text)
+            for buf, it, number, text, tag in (
+                (lbuf, lit, lnum, row.left_text, l_tag),
+                (rbuf, rit, rnum, row.right_text, r_tag),
+            ):
+                if tag in ("ours", "theirs"):
+                    buf.insert_with_tags_by_name(it, number, "lineno", tag)
+                else:
+                    buf.insert_with_tags_by_name(it, number, "lineno")
+                if tag:
+                    buf.insert_with_tags_by_name(it, text + "\n", tag)
+                else:
+                    buf.insert(it, text + "\n")

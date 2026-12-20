@@ -22,6 +22,82 @@ class TestGitBackend(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def _make_conflict(self, ours: bytes | None, theirs: bytes | None, base: bytes | None = b"base\n") -> Path:
+        path = Path(self.repo) / "file [1].txt"
+
+        def save(content, message):
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(content)
+            self.assertTrue(git_backend.stage_all(self.repo).ok)
+            result = git_backend.run_git(["commit", "--allow-empty", "-m", message], cwd=self.repo)
+            self.assertTrue(result.ok, result.output)
+
+        save(base, "Base")
+        self.assertTrue(git_backend.create_branch(self.repo, "feature", checkout=True).ok)
+        save(theirs, "Incoming")
+        self.assertTrue(git_backend.checkout_branch(self.repo, "main").ok)
+        save(ours, "Current")
+        self.assertFalse(git_backend.merge_branch(self.repo, "feature").ok)
+        self.assertTrue(git_backend.get_status(self.repo)[0].conflicted)
+        return path
+
+    def test_conflict_comparison_aligns_index_versions_and_preserves_worktree(self) -> None:
+        path = self._make_conflict(b"a\nours\nz\n", b"a\ntheirs\nextra\nz\n")
+        path.write_text("manual edits\n")
+        preview = git_backend.get_conflict_comparison(self.repo, path.name)
+        self.assertEqual(path.read_text(), "manual edits\n")
+        self.assertTrue(git_backend.get_status(self.repo)[0].conflicted)
+        self.assertEqual([(r.left_no, r.right_no) for r in preview.rows], [(1, 1), (2, 2), (None, 3), (3, 4)])
+        self.assertEqual(preview.rows[1], git_backend.SideBySideRow(2, "ours", "del", 2, "theirs", "add"))
+        self.assertEqual(preview.rows[2].left_kind, "empty")
+        self.assertEqual(preview.rows[3].right_kind, "context")
+        result = git_backend.resolve_conflict(self.repo, path.name, "manual", expected=preview)
+        self.assertTrue(result.ok, result.output)
+        self.assertEqual(git_backend.run_git(["show", f":{path.name}"], cwd=self.repo).stdout, "manual edits\n")
+        self.assertFalse(git_backend.resolve_conflict(self.repo, path.name, "ours", expected=preview).ok)
+        self.assertEqual(path.read_text(), "manual edits\n")
+
+    def test_add_add_conflict_rejects_markers_and_accepts_theirs(self) -> None:
+        path = self._make_conflict(b"ours\n", b"theirs\n", base=None)
+        preview = git_backend.get_conflict_comparison(self.repo, path.name)
+        self.assertFalse(git_backend.resolve_conflict(self.repo, path.name, "manual").ok)
+        self.assertEqual(preview.rows[0].right_text, "theirs")
+        result = git_backend.resolve_conflict(self.repo, path.name, "theirs", expected=preview)
+        self.assertTrue(result.ok, result.output)
+        self.assertEqual(path.read_bytes(), b"theirs\n")
+        self.assertTrue(git_backend.get_status(self.repo)[0].staged)
+
+    def test_conflict_accept_deletion(self) -> None:
+        path = self._make_conflict(b"ours\n", None)
+        preview = git_backend.get_conflict_comparison(self.repo, path.name)
+        self.assertIsNone(preview.theirs)
+        self.assertEqual(preview.rows[0].right_text, "Deleted")
+        self.assertEqual(preview.rows[1].left_text, "ours")
+        result = git_backend.resolve_conflict(self.repo, path.name, "theirs", expected=preview)
+        self.assertTrue(result.ok, result.output)
+        self.assertFalse(path.exists())
+        self.assertTrue(git_backend.get_status(self.repo)[0].staged)
+
+    def test_conflict_keep_file_instead_of_deletion(self) -> None:
+        path = self._make_conflict(None, b"theirs\n")
+        preview = git_backend.get_conflict_comparison(self.repo, path.name)
+        self.assertIsNone(preview.ours)
+        result = git_backend.resolve_conflict(self.repo, path.name, "theirs", expected=preview)
+        self.assertTrue(result.ok, result.output)
+        self.assertEqual(path.read_bytes(), b"theirs\n")
+
+    def test_binary_conflict_accept_ours(self) -> None:
+        path = self._make_conflict(b"ours\0\xff", b"theirs\0\xff")
+        preview = git_backend.get_conflict_comparison(self.repo, path.name)
+        self.assertIn("Binary file", preview.rows[0].left_text)
+        self.assertNotEqual(preview.rows[0].left_text, preview.rows[0].right_text)
+        result = git_backend.resolve_conflict(self.repo, path.name, "ours", expected=preview)
+        self.assertTrue(result.ok, result.output)
+        self.assertEqual(path.read_bytes(), b"ours\0\xff")
+        self.assertEqual(git_backend.get_status(self.repo), [])
+
     def test_status_stage_commit_log_and_diff(self) -> None:
         f = Path(self.repo) / "hello.txt"
         f.write_text("line1\nline2\n", encoding="utf-8")

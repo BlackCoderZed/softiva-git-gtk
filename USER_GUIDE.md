@@ -7,8 +7,10 @@
 ## 1. Installation & Launching
 
 ### Install Launcher, Icon, & File-Manager Integration
+
+Open a terminal in the root of your Softiva Git checkout, the folder containing `README.md` and `integration/`.
+
 ```bash
-cd /home/nightmare/repo/Personal/softiva-git-gtk
 ./integration/install.sh
 ```
 This automatically:
@@ -74,12 +76,22 @@ Click the **Repository menu** button in the top-left of the HeaderBar to:
 - **Staged Changes** (top-left) & **Unstaged / Untracked Changes** (bottom-left):
   - Click `+` to stage a file, `-` to unstage, or `↺` to discard working-tree changes / delete an untracked file (with confirmation).
   - Use **Stage All** / **Unstage All** in the toolbar for bulk operations.
-  - **Conflict Resolution**: Conflicted files show **Ours** and **Theirs** buttons to resolve and stage the chosen version.
+  - **Conflict resolution** — Select a conflicted file or click **Compare** to inspect both versions. The preview opens side by side and leaves your saved diff preference unchanged.
   - **In-progress Merge / Rebase**: Shows a status banner with **Continue** (for rebase) and **Abort** controls.
 - **Commit Message**:
   - Enter a message, optionally check **Amend last commit** (auto-fills the previous message) or **Sign-off**, then click **Commit** or **Commit & Push**.
 - **Diff Preview** (right pane):
   - Switch between **Unified** and **Side-by-Side** (with synchronized scrolling and line numbers). Your preference is saved automatically.
+
+### Resolving a conflict
+
+**Ours** on the left highlights changes in red. **Theirs** on the right highlights changes in green. The panes show the two versions Git saved in the index before you edited the file. During a merge, Ours is the current branch and Theirs is the incoming branch. During a rebase, Ours is the result built on the target branch so far and Theirs is the commit being replayed.
+
+- Choose **Use Ours** or **Use Theirs** to replace the **entire file** and stage it. This discards any edits you made to that file. If one side deleted it, **Accept Deletion** removes the file and stages the removal.
+- To keep parts of both versions, edit the file in your editor, remove the conflict markers, save it, then choose **Mark Resolved**.
+- Review the confirmation before proceeding. **Cancel** leaves the working file and index unchanged. Once all conflicts are resolved, commit the merge or continue the rebase.
+
+Binary files and files over 2 MiB or 20,000 lines show a summary instead of a text preview. You can still choose either version. **Stage All** and **Unstage All** are disabled while conflicts remain. You can still stage individual non-conflicted files.
 
 ---
 

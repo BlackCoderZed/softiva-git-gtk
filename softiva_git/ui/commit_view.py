@@ -34,6 +34,7 @@ class CommitView(Gtk.Box):
         self._on_repo_changed = on_repo_changed
         self._statuses: list[git_backend.FileStatus] = []
         self._last_diff_target: tuple[git_backend.FileStatus, bool] | None = None
+        self._refresh_id = 0
         self._manually_unstaged: set[str] = set()
         self._last_repo: str | None = None
         self._unstaged_checks: dict[str, Gtk.CheckButton] = {}
@@ -229,16 +230,24 @@ class CommitView(Gtk.Box):
             self._load_diff(fs, staged=staged)
 
     def refresh(self) -> None:
+        self._refresh_id += 1
+        refresh_id = self._refresh_id
         repo = self._get_repo()
         if repo != self._last_repo:
             self._last_repo = repo
             self._manually_unstaged.clear()
+            self._last_diff_target = None
+            self._diff_viewer.clear()
         if not repo:
             self._clear_lists()
             self._diff_viewer.clear("Open or clone a repository to begin.")
             return
 
         manually_excluded = set(self._manually_unstaged)
+
+        def apply_status(summary, statuses):
+            if refresh_id == self._refresh_id and repo == self._get_repo():
+                self._apply_status(summary, statuses)
 
         def worker():
             summary = git_backend.get_repo_summary(repo)
@@ -252,7 +261,7 @@ class CommitView(Gtk.Box):
                 if to_auto_stage:
                     git_backend.stage_files(repo, to_auto_stage)
                     statuses = git_backend.get_status(repo)
-            GLib.idle_add(self._apply_status, summary, statuses)
+            GLib.idle_add(apply_status, summary, statuses)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -263,8 +272,15 @@ class CommitView(Gtk.Box):
                 lb.remove(child)
 
     def _apply_status(self, summary: git_backend.RepoSummary, statuses: list[git_backend.FileStatus]) -> None:
+        if self._last_diff_target and self._last_diff_target[0].conflicted:
+            self._last_diff_target = None
+            self._diff_viewer.clear()
         self._statuses = statuses
         self._clear_lists()
+        has_conflicts = any(fs.conflicted for fs in statuses)
+        for button in (self._btn_stage_all, self._btn_unstage_all):
+            button.set_sensitive(not has_conflicts)
+            button.set_tooltip_text("Resolve conflicts first" if has_conflicts else None)
 
         if summary.state in ("merge", "rebase", "cherry-pick", "revert"):
             self._state_banner.set_text(f"In-progress {summary.state.upper()}")
@@ -301,7 +317,7 @@ class CommitView(Gtk.Box):
         box.set_margin_bottom(4)
 
         # Reserve the same checkbox column in both lists, using the theme's width.
-        if is_staged:
+        if is_staged or fs.conflicted:
             check_slot = Gtk.Box()
         else:
             chk = Gtk.CheckButton()
@@ -329,16 +345,10 @@ class CommitView(Gtk.Box):
         lbl.set_ellipsize(3)  # Pango.EllipsizeMode.END
         box.append(lbl)
 
-        if fs.conflicted and not is_staged:
-            ours_btn = Gtk.Button(label="Ours", tooltip_text="Resolve using current branch (ours)")
-            ours_btn.add_css_class("flat")
-            ours_btn.connect("clicked", lambda *_: self._resolve(fs.path, "ours"))
-            box.append(ours_btn)
-
-            theirs_btn = Gtk.Button(label="Theirs", tooltip_text="Resolve using incoming branch (theirs)")
-            theirs_btn.add_css_class("flat")
-            theirs_btn.connect("clicked", lambda *_: self._resolve(fs.path, "theirs"))
-            box.append(theirs_btn)
+        if fs.conflicted:
+            compare = Gtk.Button(label="Compare", tooltip_text="Compare Ours and Theirs")
+            compare.connect("clicked", lambda *_: self._unstaged_list.select_row(row))
+            box.append(compare)
         elif is_staged:
             unstage_btn = Gtk.Button(icon_name="list-remove-symbolic", tooltip_text="Unstage file")
             unstage_btn.add_css_class("flat")
@@ -375,14 +385,32 @@ class CommitView(Gtk.Box):
         repo = self._get_repo()
         if not repo:
             return
-        self._last_diff_target = (fs, staged)
+        if fs.conflicted or (self._last_diff_target and self._last_diff_target[0].conflicted):
+            self._diff_viewer.clear("Loading comparison…" if fs.conflicted else "Loading diff…")
+        target = self._last_diff_target = (fs, staged)
         whole = self._diff_viewer.whole_file
         mode_tag = "Staged" if staged else ("Untracked" if fs.untracked else "Working Tree")
         title = f"{fs.path} ({mode_tag})"
 
+        def show_preview(result):
+            if target is not self._last_diff_target or repo != self._get_repo():
+                return
+            if isinstance(result, git_backend.ConflictComparison):
+                self._diff_viewer.set_conflict(result, lambda strategy: self._resolve(repo, result, strategy))
+            elif fs.conflicted:
+                self._diff_viewer.clear(result)
+            else:
+                self._diff_viewer.set_diff(result, title)
+
         def worker():
-            txt = git_backend.get_diff(repo, fs.path, staged=staged, untracked=fs.untracked, whole_file=whole)
-            GLib.idle_add(self._diff_viewer.set_diff, txt, title)
+            if fs.conflicted:
+                try:
+                    result = git_backend.get_conflict_comparison(repo, fs.path)
+                except ValueError as exc:
+                    result = str(exc)
+            else:
+                result = git_backend.get_diff(repo, fs.path, staged=staged, untracked=fs.untracked, whole_file=whole)
+            GLib.idle_add(show_preview, result)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -456,14 +484,33 @@ class CommitView(Gtk.Box):
             on_confirm=confirmed,
         )
 
-    def _resolve(self, path: str, strategy: str) -> None:
-        repo = self._get_repo()
-        if not repo:
-            return
-        res = git_backend.resolve_conflict(repo, path, strategy)
-        if not res.ok:
-            show_message(self._get_window(), "Resolve Failed", res.output)
-        self.refresh()
+    def _resolve(self, repo: str, comparison: git_backend.ConflictComparison, strategy: str) -> None:
+        path = comparison.path
+        if strategy == "manual":
+            action = "Mark Resolved"
+            message = f"Stage your saved changes to ‘{path}’? Check that you removed all conflict markers."
+        elif (comparison.ours if strategy == "ours" else comparison.theirs) is None:
+            action = "Accept Deletion"
+            message = f"Delete ‘{path}’ and stage its removal? Any edits to this file will be lost."
+        else:
+            action = f"Use {strategy.title()}"
+            message = f"Replace the entire file ‘{path}’ with {strategy.title()} and stage it? Any edits will be lost."
+
+        def confirmed():
+            if repo != self._get_repo():
+                return
+            res = git_backend.resolve_conflict(repo, path, strategy, expected=comparison)
+            if not res.ok:
+                show_message(self._get_window(), "Resolve Failed", res.output)
+                return
+            self._last_diff_target = None
+            self._diff_viewer.clear(f"Resolved {path}.")
+            self.refresh()
+
+        show_confirm(
+            self._get_window(), "Resolve Conflict", message, confirm_label=action,
+            destructive=strategy != "manual", on_confirm=confirmed,
+        )
 
     def _on_continue_op(self, _btn: Gtk.Button) -> None:
         repo = self._get_repo()

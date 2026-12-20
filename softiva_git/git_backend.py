@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 import shlex
@@ -520,14 +521,112 @@ def discard_changes(repo_path: str, paths: list[str], remove_untracked: bool = F
     return GitResult(True, 0, "Discarded selected changes.", "")
 
 
-def resolve_conflict(repo_path: str, path: str, strategy: str) -> GitResult:
-    if strategy not in ("ours", "theirs"):
+@dataclass(frozen=True)
+class ConflictVersion:
+    mode: str
+    oid: str
+
+
+@dataclass
+class ConflictComparison:
+    path: str
+    ours: ConflictVersion | None
+    theirs: ConflictVersion | None
+    rows: list[SideBySideRow]
+
+
+def _conflict_versions(repo_path: str, path: str) -> tuple[ConflictVersion | None, ConflictVersion | None]:
+    """An absent stage means deletion only if this exact path is unmerged."""
+    result = run_git(["--literal-pathspecs", "ls-files", "-u", "-z", "--", path], cwd=repo_path)
+    if not result.ok:
+        raise ValueError(result.output)
+    stages = {}
+    for entry in result.stdout.split("\0"):
+        info, _, name = entry.partition("\t")
+        if name == path:
+            mode, oid, stage = info.split()
+            stages[stage] = ConflictVersion(mode, oid)
+    if not stages:
+        raise ValueError(f"{path} is no longer conflicted. Refresh the file list.")
+    return stages.get("2"), stages.get("3")
+
+
+def _conflict_lines(repo_path: str, version: ConflictVersion | None) -> tuple[str, list[str]]:
+    if version is None:
+        return "Deleted", []
+    if version.mode == "160000":
+        return f"Submodule {version.oid[:12]}", []
+    size = run_git(["cat-file", "-s", version.oid], cwd=repo_path)
+    if not size.ok:
+        raise ValueError(size.output)
+    length = int(size.stdout)
+    summary = f"{length:,} bytes · {version.oid[:12]}"
+    if length > 2 * 1024 * 1024:
+        return f"Too large to preview · {summary}", []
+    blob = run_git(["cat-file", "blob", version.oid], cwd=repo_path)
+    if not blob.ok:
+        raise ValueError(blob.output)
+    if "\0" in blob.stdout:
+        return f"Binary file · {summary}", []
+    if not blob.stdout:
+        return "Empty file", []
+    lines = blob.stdout.splitlines(keepends=True)
+    if len(lines) > 20000:
+        return f"Too many lines to preview · {summary}", []
+    if not lines[-1].endswith("\n"):
+        lines[-1] += "  [no newline at end of file]"
+    return "", lines
+
+
+def get_conflict_comparison(repo_path: str, path: str) -> ConflictComparison:
+    """Compare index stages 2 and 3 without reading or rewriting the working file."""
+    ours, theirs = _conflict_versions(repo_path, path)
+    left_info, left = _conflict_lines(repo_path, ours)
+    right_info, right = _conflict_lines(repo_path, theirs)
+    rows = []
+    if left_info or right_info:
+        rows.append(SideBySideRow(None, left_info, "header", None, right_info, "header"))
+    for op, i, end_i, j, end_j in difflib.SequenceMatcher(None, left, right).get_opcodes():
+        for offset in range(max(end_i - i, end_j - j)):
+            li, ri = i + offset, j + offset
+            rows.append(SideBySideRow(
+                li + 1 if li < end_i else None,
+                left[li].rstrip("\n") if li < end_i else "",
+                "empty" if li >= end_i else "context" if op == "equal" else "del",
+                ri + 1 if ri < end_j else None,
+                right[ri].rstrip("\n") if ri < end_j else "",
+                "empty" if ri >= end_j else "context" if op == "equal" else "add",
+            ))
+    return ConflictComparison(path, ours, theirs, rows)
+
+
+def resolve_conflict(
+    repo_path: str, path: str, strategy: str, expected: ConflictComparison | None = None,
+) -> GitResult:
+    if strategy not in ("ours", "theirs", "manual"):
         return GitResult(False, 1, "", f"Invalid strategy: {strategy}")
-    flag = "--ours" if strategy == "ours" else "--theirs"
-    res = run_git(["checkout", flag, "--", path], cwd=repo_path)
-    if not res.ok:
-        return res
-    return stage_files(repo_path, [path])
+    try:
+        ours, theirs = _conflict_versions(repo_path, path)
+    except ValueError as exc:
+        return GitResult(False, 1, "", str(exc))
+    if expected and (expected.path, expected.ours, expected.theirs) != (path, ours, theirs):
+        return GitResult(False, 1, "", "The conflict changed. Refresh and compare again.")
+    if strategy == "manual":
+        check = run_git(["--literal-pathspecs", "diff", "--check", "--", path], cwd=repo_path)
+        if "leftover conflict marker" in check.stdout:
+            return GitResult(False, 1, "", f"Remove the conflict markers from {path} before staging it.")
+        if check.returncode not in (0, 2):  # --check also reports whitespace issues with exit code 2.
+            return check
+    else:
+        chosen = ours if strategy == "ours" else theirs
+        if chosen is None:
+            return run_git(["--literal-pathspecs", "rm", "--", path], cwd=repo_path)
+        if chosen.mode == "160000":
+            return GitResult(False, 1, "", "Resolve this submodule manually, then mark it resolved.")
+        res = run_git(["--literal-pathspecs", "checkout", f"--{strategy}", "--", path], cwd=repo_path)
+        if not res.ok:
+            return res
+    return run_git(["--literal-pathspecs", "add", "--", path], cwd=repo_path)
 
 
 def get_last_commit_message(repo_path: str) -> str:
