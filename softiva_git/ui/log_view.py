@@ -9,7 +9,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import GLib, Gtk
+from gi.repository import GLib, Gtk, Pango
 
 from .. import git_backend
 from ..config_store import ConfigStore
@@ -66,6 +66,7 @@ class LogView(Gtk.Box):
         self._selected_lbl = Gtk.Label(label="Select a commit to inspect or act on it")
         self._selected_lbl.set_xalign(0)
         self._selected_lbl.set_hexpand(True)
+        self._selected_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         self._selected_lbl.add_css_class("dim-label")
         self._action_bar.append(self._selected_lbl)
 
@@ -127,6 +128,7 @@ class LogView(Gtk.Box):
         self._details_label = Gtk.Label(label="")
         self._details_label.set_xalign(0)
         self._details_label.set_wrap(True)
+        self._details_label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self._details_label.set_selectable(True)
         left_box.append(self._details_label)
 
@@ -214,6 +216,8 @@ class LogView(Gtk.Box):
 
     def _populate_commits(self, commits: list[git_backend.CommitInfo]) -> None:
         self._clear()
+        date_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        hash_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
         for c in commits:
             row = Gtk.ListBoxRow()
             row._commit = c  # type: ignore[attr-defined]
@@ -224,11 +228,21 @@ class LogView(Gtk.Box):
             graph = GraphCell(c)
             hbox.append(graph)
 
-            # Refs badges
+            # Keep the subject next to the graph even when a commit has refs.
+            subj = Gtk.Label(label=c.subject)
+            subj.set_xalign(0)
+            subj.set_hexpand(True)
+            subj.set_ellipsize(Pango.EllipsizeMode.END)
+            subj.set_tooltip_text(c.subject)
+            hbox.append(subj)
+
             if c.refs:
                 ref_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
                 for ref in c.refs[:4]:
                     badge = Gtk.Label(label=ref)
+                    badge.set_max_width_chars(18)
+                    badge.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+                    badge.set_tooltip_text(ref)
                     badge.add_css_class("caption")
                     if "HEAD" in ref:
                         badge.add_css_class("accent")
@@ -239,28 +253,27 @@ class LogView(Gtk.Box):
                     ref_box.append(badge)
                 hbox.append(ref_box)
 
-            subj = Gtk.Label(label=c.subject)
-            subj.set_xalign(0)
-            subj.set_hexpand(True)
-            subj.set_ellipsize(3)
-            hbox.append(subj)
-
             author = Gtk.Label(label=c.author_name)
             author.add_css_class("dim-label")
             author.set_width_chars(16)
+            author.set_max_width_chars(16)
             author.set_xalign(1)
-            author.set_ellipsize(3)
+            author.set_ellipsize(Pango.EllipsizeMode.END)
+            author.set_tooltip_text(c.author_name)
             hbox.append(author)
 
             date_lbl = Gtk.Label(label=c.relative_date)
             date_lbl.add_css_class("dim-label")
             date_lbl.set_width_chars(14)
             date_lbl.set_xalign(1)
+            date_column.add_widget(date_lbl)
             hbox.append(date_lbl)
 
             hash_lbl = Gtk.Label(label=c.short_hash)
             hash_lbl.add_css_class("monospace")
             hash_lbl.add_css_class("dim-label")
+            hash_lbl.set_xalign(1)
+            hash_column.add_widget(hash_lbl)
             hbox.append(hash_lbl)
 
             row.set_child(hbox)
@@ -273,6 +286,7 @@ class LogView(Gtk.Box):
         self._selected_commit = c
         self._selected_file_path = None
         self._selected_lbl.set_text(f"{c.short_hash} — {c.subject}")
+        self._selected_lbl.set_tooltip_text(self._selected_lbl.get_text())
         self._set_actions_sensitive(True)
 
         body_part = f"\n\n{c.body}" if c.body else ""
@@ -301,6 +315,7 @@ class LogView(Gtk.Box):
         while child := self._files_list.get_first_child():
             self._files_list.remove(child)
 
+        status_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
         for status, path in files:
             row = Gtk.ListBoxRow()
             row._file_path = path  # type: ignore[attr-defined]
@@ -314,6 +329,8 @@ class LogView(Gtk.Box):
 
             st_lbl = Gtk.Label(label=status)
             st_lbl.set_width_chars(3)
+            st_lbl.set_xalign(0)
+            status_column.add_widget(st_lbl)
             st_lbl.add_css_class("heading")
             box.append(st_lbl)
 

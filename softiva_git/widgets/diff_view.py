@@ -5,7 +5,7 @@ from __future__ import annotations
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk
+from gi.repository import Gtk, Pango
 
 from ..git_backend import parse_unified_diff
 
@@ -36,6 +36,7 @@ class DiffViewer(Gtk.Box):
         self._title_label = Gtk.Label(label="Diff Preview")
         self._title_label.set_xalign(0)
         self._title_label.set_hexpand(True)
+        self._title_label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
         self._title_label.add_css_class("heading")
         bar.append(self._title_label)
 
@@ -167,11 +168,13 @@ class DiffViewer(Gtk.Box):
 
     def set_diff(self, diff_text: str, title: str = "Diff Preview") -> None:
         self._title_label.set_text(title)
+        self._title_label.set_tooltip_text(title)
         self._diff_text = diff_text or ""
         self._render()
 
     def clear(self, placeholder: str = "Select a file to view diff.") -> None:
         self._title_label.set_text("Diff Preview")
+        self._title_label.set_tooltip_text(None)
         self._diff_text = ""
         for tv in (self._unified_view, self._left_view, self._right_view):
             tv.get_buffer().set_text(placeholder)

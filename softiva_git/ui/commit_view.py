@@ -37,6 +37,7 @@ class CommitView(Gtk.Box):
         self._manually_unstaged: set[str] = set()
         self._last_repo: str | None = None
         self._unstaged_checks: dict[str, Gtk.CheckButton] = {}
+        self._check_column = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
 
         # Action toolbar
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -88,6 +89,8 @@ class CommitView(Gtk.Box):
         paned.set_vexpand(True)
         paned.set_hexpand(True)
         paned.set_position(450)
+        paned.set_shrink_start_child(False)
+        paned.set_shrink_end_child(False)
 
         left_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         left_box.set_margin_start(8)
@@ -97,6 +100,8 @@ class CommitView(Gtk.Box):
         files_paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
         files_paned.set_vexpand(True)
         files_paned.set_position(220)
+        files_paned.set_shrink_start_child(False)
+        files_paned.set_shrink_end_child(False)
 
         # Staged section
         staged_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -117,28 +122,28 @@ class CommitView(Gtk.Box):
 
         # Unstaged / Untracked / Conflicted section
         unstaged_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        unstaged_hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         unstaged_hdr = Gtk.Label(label="Unstaged & Untracked Changes")
         unstaged_hdr.set_xalign(0)
-        unstaged_hdr.set_hexpand(True)
         unstaged_hdr.add_css_class("heading")
-        unstaged_hdr_box.append(unstaged_hdr)
+        unstaged_box.append(unstaged_hdr)
+
+        selection_actions = Gtk.Box(spacing=4, halign=Gtk.Align.END)
 
         sel_all_btn = Gtk.Button(label="Select All")
         sel_all_btn.add_css_class("flat")
         sel_all_btn.connect("clicked", lambda *_: self._set_all_unstaged_checked(True))
-        unstaged_hdr_box.append(sel_all_btn)
+        selection_actions.append(sel_all_btn)
 
         unsel_all_btn = Gtk.Button(label="Unselect All")
         unsel_all_btn.add_css_class("flat")
         unsel_all_btn.connect("clicked", lambda *_: self._set_all_unstaged_checked(False))
-        unstaged_hdr_box.append(unsel_all_btn)
+        selection_actions.append(unsel_all_btn)
 
         stage_sel_btn = Gtk.Button(label="Stage Selected")
         stage_sel_btn.connect("clicked", self._on_stage_selected)
-        unstaged_hdr_box.append(stage_sel_btn)
+        selection_actions.append(stage_sel_btn)
 
-        unstaged_box.append(unstaged_hdr_box)
+        unstaged_box.append(selection_actions)
 
         self._unstaged_list = Gtk.ListBox()
         self._unstaged_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
@@ -295,12 +300,18 @@ class CommitView(Gtk.Box):
         box.set_margin_top(4)
         box.set_margin_bottom(4)
 
-        if not is_staged:
+        # Reserve the same checkbox column in both lists, using the theme's width.
+        if is_staged:
+            check_slot = Gtk.Box()
+        else:
             chk = Gtk.CheckButton()
             self._unstaged_checks[fs.path] = chk
-            box.append(chk)
+            check_slot = chk
+        self._check_column.add_widget(check_slot)
+        box.append(check_slot)
 
         badge = Gtk.Label(label=fs.status_label[:3].upper())
+        badge.add_css_class("monospace")
         badge.set_width_chars(4)
         if fs.conflicted:
             badge.add_css_class("error")
