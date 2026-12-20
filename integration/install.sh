@@ -30,8 +30,9 @@ EOF
 chmod +x "$BIN_DIR/softiva-git"
 
 # Install .desktop entry
-sed "s|Exec=.*|Exec=$BIN_DIR/softiva-git %F|" "$APP_DIR/integration/softiva-git-gtk.desktop" > "$DESKTOP_DIR/softiva-git-gtk.desktop"
-chmod +x "$DESKTOP_DIR/softiva-git-gtk.desktop"
+sed "s|Exec=.*|Exec=$BIN_DIR/softiva-git %F|" "$APP_DIR/integration/dev.softiva.GitGui.desktop" > "$DESKTOP_DIR/dev.softiva.GitGui.desktop"
+chmod +x "$DESKTOP_DIR/dev.softiva.GitGui.desktop"
+rm -f "$DESKTOP_DIR/softiva-git-gtk.desktop"
 
 # Install Nautilus / file-manager context menu scripts
 cp "$APP_DIR/integration/nautilus-scripts/"* "$NAUTILUS_DIR/"
@@ -39,5 +40,5 @@ chmod +x "$NAUTILUS_DIR/"*
 
 echo "Installed Softiva Git:"
 echo "  CLI launcher: $BIN_DIR/softiva-git"
-echo "  Desktop entry: $DESKTOP_DIR/softiva-git-gtk.desktop"
+echo "  Desktop entry: $DESKTOP_DIR/dev.softiva.GitGui.desktop"
 echo "  File-manager scripts: $NAUTILUS_DIR"

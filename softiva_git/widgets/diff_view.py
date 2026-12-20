@@ -32,6 +32,7 @@ class DiffViewer(Gtk.Box):
 
         # Header bar
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bar.add_css_class("softiva-toolbar")
         bar.set_margin_start(6)
         bar.set_margin_end(6)
         bar.set_margin_top(4)
@@ -165,6 +166,7 @@ class DiffViewer(Gtk.Box):
         tv.set_top_margin(6)
         tv.set_bottom_margin(6)
         tv.set_wrap_mode(Gtk.WrapMode.NONE)
+        tv.add_css_class("softiva-code-surface")
 
         buf = tv.get_buffer()
         buf.create_tag("add", background="rgba(46, 160, 67, 0.22)", foreground="#2da44e")

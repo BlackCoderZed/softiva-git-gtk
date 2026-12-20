@@ -89,11 +89,13 @@ class SyncView(Gtk.Box):
 
         # Remotes section
         rem_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        rem_box.add_css_class("softiva-surface")
         rem_hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         rem_hdr = Gtk.Label(label="Configured Remotes")
         rem_hdr.set_xalign(0)
         rem_hdr.set_hexpand(True)
         rem_hdr.add_css_class("heading")
+        rem_hdr.add_css_class("softiva-section-heading")
         rem_hdr_box.append(rem_hdr)
 
         add_rem_btn = Gtk.Button(label="Add Remote...")
@@ -112,10 +114,12 @@ class SyncView(Gtk.Box):
 
         # Command output log
         log_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        log_box.add_css_class("softiva-surface")
         log_box.set_margin_start(8)
         log_hdr = Gtk.Label(label="Command Output")
         log_hdr.set_xalign(0)
         log_hdr.add_css_class("heading")
+        log_hdr.add_css_class("softiva-section-heading")
         log_box.append(log_hdr)
 
         self._log_view = Gtk.TextView()

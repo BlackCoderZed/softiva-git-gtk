@@ -22,6 +22,7 @@ class BlameView(Gtk.Box):
         self._all_files: list[str] = []
 
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.add_css_class("softiva-toolbar")
         bar.set_margin_start(8)
         bar.set_margin_end(8)
         bar.set_margin_top(6)
@@ -45,6 +46,7 @@ class BlameView(Gtk.Box):
         self._file_list.add_css_class("boxed-list")
         self._file_list.connect("row-selected", self._on_file_selected)
         f_scroll = Gtk.ScrolledWindow()
+        f_scroll.add_css_class("softiva-surface")
         f_scroll.set_margin_start(8)
         f_scroll.set_margin_bottom(8)
         f_scroll.set_child(self._file_list)
@@ -57,12 +59,14 @@ class BlameView(Gtk.Box):
         self._blame_tv.set_left_margin(8)
         self._blame_tv.set_top_margin(6)
         self._blame_tv.set_wrap_mode(Gtk.WrapMode.NONE)
+        self._blame_tv.add_css_class("softiva-code-surface")
 
         buf = self._blame_tv.get_buffer()
         buf.create_tag("meta", foreground="#58a6ff")
         buf.create_tag("lineno", foreground="#8b949e")
 
         b_scroll = Gtk.ScrolledWindow()
+        b_scroll.add_css_class("softiva-surface")
         b_scroll.set_margin_end(8)
         b_scroll.set_margin_bottom(8)
         b_scroll.set_child(self._blame_tv)

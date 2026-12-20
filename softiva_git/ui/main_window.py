@@ -36,10 +36,19 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Register bundled icon path so window icon works even before running install.sh
         icons_dir = Path(__file__).resolve().parent.parent.parent / "integration" / "icons"
-        if icons_dir.is_dir():
-            display = Gdk.Display.get_default()
-            if display is not None:
+        display = Gdk.Display.get_default()
+        if display is not None:
+            if icons_dir.is_dir():
                 Gtk.IconTheme.get_for_display(display).add_search_path(str(icons_dir))
+            stylesheet = Path(__file__).with_name("style.css")
+            if stylesheet.is_file():
+                self._style_provider = Gtk.CssProvider()
+                self._style_provider.load_from_path(str(stylesheet))
+                Gtk.StyleContext.add_provider_for_display(
+                    display,
+                    self._style_provider,
+                    Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+                )
         self.set_icon_name(APP_ID)
 
         w, h = config.get_window_size()
@@ -127,6 +136,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._status_bar.set_xalign(0)
         self._status_bar.add_css_class("dim-label")
         self._status_bar.add_css_class("caption")
+        self._status_bar.add_css_class("softiva-status")
         self._status_bar.set_margin_start(12)
         self._status_bar.set_margin_end(12)
         self._status_bar.set_margin_top(4)

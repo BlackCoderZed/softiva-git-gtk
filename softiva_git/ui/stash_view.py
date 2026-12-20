@@ -36,6 +36,7 @@ class StashView(Gtk.Box):
 
         # Save Stash bar
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.add_css_class("softiva-toolbar")
         bar.set_margin_start(8)
         bar.set_margin_end(8)
         bar.set_margin_top(6)
@@ -70,6 +71,7 @@ class StashView(Gtk.Box):
         self._stash_list.add_css_class("boxed-list")
         self._stash_list.connect("row-selected", self._on_stash_selected)
         s_scroll = Gtk.ScrolledWindow()
+        s_scroll.add_css_class("softiva-surface")
         s_scroll.set_margin_start(8)
         s_scroll.set_margin_bottom(8)
         s_scroll.set_child(self._stash_list)

@@ -38,6 +38,7 @@ class LogView(Gtk.Box):
 
         # Top search & filter bar
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.add_css_class("softiva-toolbar")
         bar.set_margin_start(8)
         bar.set_margin_end(8)
         bar.set_margin_top(6)
@@ -60,6 +61,7 @@ class LogView(Gtk.Box):
 
         # Selected commit action bar (TortoiseGit context actions)
         self._action_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._action_bar.add_css_class("softiva-toolbar")
         self._action_bar.set_margin_start(8)
         self._action_bar.set_margin_end(8)
 
@@ -112,6 +114,7 @@ class LogView(Gtk.Box):
         self._commit_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self._commit_list.connect("row-selected", self._on_commit_selected)
         list_scroll = Gtk.ScrolledWindow()
+        list_scroll.add_css_class("softiva-surface")
         list_scroll.set_margin_start(8)
         list_scroll.set_margin_end(8)
         list_scroll.set_child(self._commit_list)
@@ -122,6 +125,7 @@ class LogView(Gtk.Box):
         bpaned.set_position(380)
 
         left_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        left_box.add_css_class("softiva-surface")
         left_box.set_margin_start(8)
         left_box.set_margin_bottom(8)
 
@@ -135,6 +139,7 @@ class LogView(Gtk.Box):
         files_hdr = Gtk.Label(label="Changed Files")
         files_hdr.set_xalign(0)
         files_hdr.add_css_class("heading")
+        files_hdr.add_css_class("softiva-section-heading")
         left_box.append(files_hdr)
 
         self._files_list = Gtk.ListBox()

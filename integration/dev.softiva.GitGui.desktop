@@ -2,7 +2,7 @@
 Type=Application
 Name=Softiva Git
 Comment=TortoiseGit-inspired Git GUI for Linux
-Exec=/home/nightmare/.local/bin/softiva-git %F
+Exec=softiva-git %F
 Icon=dev.softiva.GitGui
 Terminal=false
 Categories=Development;RevisionControl;

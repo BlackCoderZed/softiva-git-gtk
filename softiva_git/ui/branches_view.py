@@ -31,6 +31,7 @@ class BranchesView(Gtk.Box):
 
         # Top toolbar
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.add_css_class("softiva-toolbar")
         bar.set_margin_start(8)
         bar.set_margin_end(8)
         bar.set_margin_top(6)
@@ -60,11 +61,13 @@ class BranchesView(Gtk.Box):
 
         # Left: Branches
         b_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        b_box.add_css_class("softiva-surface")
         b_box.set_margin_start(8)
         b_box.set_margin_bottom(8)
         b_hdr = Gtk.Label(label="Branches (Local & Remote)")
         b_hdr.set_xalign(0)
         b_hdr.add_css_class("heading")
+        b_hdr.add_css_class("softiva-section-heading")
         b_box.append(b_hdr)
 
         self._branch_list = Gtk.ListBox()
@@ -78,11 +81,13 @@ class BranchesView(Gtk.Box):
 
         # Right: Tags
         t_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        t_box.add_css_class("softiva-surface")
         t_box.set_margin_end(8)
         t_box.set_margin_bottom(8)
         t_hdr = Gtk.Label(label="Tags")
         t_hdr.set_xalign(0)
         t_hdr.add_css_class("heading")
+        t_hdr.add_css_class("softiva-section-heading")
         t_box.append(t_hdr)
 
         self._tag_list = Gtk.ListBox()

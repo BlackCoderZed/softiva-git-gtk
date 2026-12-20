@@ -42,6 +42,7 @@ class CommitView(Gtk.Box):
 
         # Action toolbar
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        toolbar.add_css_class("softiva-toolbar")
         toolbar.set_margin_start(8)
         toolbar.set_margin_end(8)
         toolbar.set_margin_top(6)
@@ -106,9 +107,11 @@ class CommitView(Gtk.Box):
 
         # Staged section
         staged_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        staged_hdr = Gtk.Label(label="Staged Changes (Will be committed)")
+        staged_box.add_css_class("softiva-surface")
+        staged_hdr = Gtk.Label(label="Staged Changes")
         staged_hdr.set_xalign(0)
         staged_hdr.add_css_class("heading")
+        staged_hdr.add_css_class("softiva-section-heading")
         staged_box.append(staged_hdr)
 
         self._staged_list = Gtk.ListBox()
@@ -123,9 +126,11 @@ class CommitView(Gtk.Box):
 
         # Unstaged / Untracked / Conflicted section
         unstaged_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        unstaged_hdr = Gtk.Label(label="Unstaged & Untracked Changes")
+        unstaged_box.add_css_class("softiva-surface")
+        unstaged_hdr = Gtk.Label(label="Unstaged Changes")
         unstaged_hdr.set_xalign(0)
         unstaged_hdr.add_css_class("heading")
+        unstaged_hdr.add_css_class("softiva-section-heading")
         unstaged_box.append(unstaged_hdr)
 
         selection_actions = Gtk.Box(spacing=4, halign=Gtk.Align.END)
@@ -160,6 +165,7 @@ class CommitView(Gtk.Box):
 
         # Commit message & options box
         commit_frame = Gtk.Frame()
+        commit_frame.add_css_class("softiva-surface")
         commit_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         commit_inner.set_margin_start(8)
         commit_inner.set_margin_end(8)
@@ -214,6 +220,7 @@ class CommitView(Gtk.Box):
             on_mode_changed=self._save_diff_mode,
             on_whole_file_changed=self._on_whole_file_changed,
         )
+        self._diff_viewer.add_css_class("softiva-surface")
         self._diff_viewer.set_margin_end(8)
         self._diff_viewer.set_margin_bottom(8)
         paned.set_end_child(self._diff_viewer)
