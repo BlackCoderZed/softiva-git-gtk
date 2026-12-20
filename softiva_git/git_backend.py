@@ -693,6 +693,33 @@ def get_diff(
     return res.stdout if res.ok else res.stderr
 
 
+def get_added_file_diff(repo_path: str, path: str, staged: bool = False, whole_file: bool = True) -> str:
+    if staged:
+        res = run_git(["show", f":{path}"], cwd=repo_path)
+        if not res.ok:
+            return res.stderr
+        content = res.stdout
+    else:
+        full = Path(repo_path) / path
+        if not full.is_file():
+            return ""
+        try:
+            content = full.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return f"Cannot read file: {exc}"
+
+    lines = content.splitlines()
+    max_lines = 20000 if whole_file else 2000
+    header = (
+        f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+        f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n"
+    )
+    body = "\n".join(f"+{line}" for line in lines[:max_lines])
+    if len(lines) > max_lines:
+        body += "\n... (truncated)"
+    return header + body
+
+
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$")
 
 

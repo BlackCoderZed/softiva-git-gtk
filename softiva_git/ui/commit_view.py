@@ -429,6 +429,8 @@ class CommitView(Gtk.Box):
                     result = str(exc)
             else:
                 result = git_backend.get_diff(repo, fs.path, staged=staged, untracked=fs.untracked, whole_file=whole)
+                if not result and staged and fs.index_status == "A":
+                    result = git_backend.get_added_file_diff(repo, fs.path, staged=True, whole_file=whole)
             GLib.idle_add(show_preview, result)
 
         threading.Thread(target=worker, daemon=True).start()

@@ -148,6 +148,27 @@ class TestGitBackend(unittest.TestCase):
         self.assertEqual(len(blame), 3)
         self.assertEqual(blame[0].author, "Test User")
 
+    def test_added_file_diff_uses_worktree_or_staged_content(self) -> None:
+        path = Path(self.repo) / "new file.txt"
+        path.write_text("first line\nsecond line\n", encoding="utf-8")
+
+        untracked_diff = git_backend.get_diff(self.repo, path.name, untracked=True)
+        self.assertIn("+first line", untracked_diff)
+        self.assertIn("+second line", untracked_diff)
+
+        self.assertTrue(git_backend.stage_files(self.repo, [path.name]).ok)
+        path.write_text("worktree-only line\n", encoding="utf-8")
+        staged_diff = git_backend.get_added_file_diff(self.repo, path.name, staged=True)
+        self.assertIn("+first line", staged_diff)
+        self.assertIn("+second line", staged_diff)
+        self.assertNotIn("+worktree-only line", staged_diff)
+        added_lines = [
+            row.right_text
+            for row in git_backend.parse_unified_diff(staged_diff)
+            if row.right_kind == "add"
+        ]
+        self.assertEqual(added_lines, ["first line", "second line"])
+
     def test_branch_merge_tag_and_stash(self) -> None:
         f = Path(self.repo) / "app.py"
         f.write_text("v = 1\n", encoding="utf-8")
